@@ -30,6 +30,20 @@ admin.initializeApp({
 
 const db = admin.database();
 const app = express();
+// Temporary request debugging
+app.use((req, res, next) => {
+  console.log(
+    `[REQUEST] ${new Date().toISOString()} ${req.method} ${req.path}`,
+    'Origin:',
+    req.headers.origin || 'No Origin'
+  );
+
+  res.on('finish', () => {
+    console.log(`[RESPONSE] ${req.method} ${req.path} - ${res.statusCode}`);
+  });
+
+  next();
+});
 
 if (process.env.TRUST_PROXY === 'true') {
   app.set('trust proxy', 1);
