@@ -31,28 +31,59 @@ admin.initializeApp({
 const db = admin.database();
 const app = express();
 
-app.set('trust proxy', 1);
+if (process.env.TRUST_PROXY === 'true') {
+  app.set('trust proxy', 1);
+}
 
 const allowedOrigins = (process.env.FRONTEND_ORIGINS || '')
   .split(',')
   .map(x => x.trim())
   .filter(Boolean);
 
+app.disable('x-powered-by');
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader(
+    'Permissions-Policy',
+    'camera=(), microphone=(), geolocation=()'
+  );
+  next();
+});
+
 app.use(cors({
   origin(origin, callback) {
-    if (
-      !origin ||
-      allowedOrigins.length === 0 ||
-      allowedOrigins.includes(origin)
-    ) {
+    if (!origin) return callback(null, true);
+
+    if (allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
+
     return callback(new Error('Origin not allowed'));
-  }
+  },
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'Idempotency-Key'
+  ],
+  credentials: false,
+  maxAge: 600
 }));
 
-app.use(express.json({ limit: '100kb' }));
-app.use(express.urlencoded({ extended: true, limit: '100kb' }));
+app.use(express.json({
+  limit: '50kb',
+  strict: true
+}));
+
+app.use(express.urlencoded({
+  extended: false,
+  limit: '20kb',
+  parameterLimit: 50
+}));
 
 app.use('/api/', rateLimit({
   windowMs: 60000,
@@ -65,7 +96,7 @@ const STATUS_URL = 'https://pay.zapupi.com/api/order-status';
 const BASE_URL = process.env.PUBLIC_BASE_URL.replace(/\/$/, '');
 const RETURN_URL = process.env.APP_RETURN_URL || '';
 
-const GST_RATE = 0.025; // 2.5% GST
+const GST_RATE = 0.025;
 
 function roundMoney(value) {
   return Number(Number(value).toFixed(2));
@@ -89,6 +120,7 @@ async function authenticate(req, res, next) {
     }
 
     req.user = await admin.auth().verifyIdToken(match[1]);
+
     next();
   } catch (error) {
     return errorResponse(res, 401, 'Invalid login token');
@@ -117,11 +149,22 @@ async function zapupiRequest(url, body) {
 function normalizeStatus(value) {
   const status = String(value || '').trim().toLowerCase();
 
-  if (['success', 'successful', 'paid', 'completed'].includes(status)) {
+  if ([
+    'success',
+    'successful',
+    'paid',
+    'completed'
+  ].includes(status)) {
     return 'success';
   }
 
-  if (['failed', 'failure', 'cancelled', 'canceled', 'expired'].includes(status)) {
+  if ([
+    'failed',
+    'failure',
+    'cancelled',
+    'canceled',
+    'expired'
+  ].includes(status)) {
     return 'failed';
   }
 
@@ -143,20 +186,27 @@ async function verifyPayment(orderId) {
 
 async function creditWallet(orderId, order, payment) {
   const expectedAmount = Number(order.amount);
-  const paidAmount = payment.amount !== undefined && payment.amount !== null && payment.amount !== ''
-    ? Number(payment.amount)
-    : expectedAmount;
 
-  if (!Number.isFinite(expectedAmount) || expectedAmount <= 0) {
-    throw new Error('Invalid order amount');
+  const paidAmount =
+    payment.amount !== undefined &&
+    payment.amount !== null &&
+    payment.amount !== ''
+      ? Number(payment.amount)
+      : expectedAmount;
+
+  if (
+    !Number.isFinite(expectedAmount) ||
+    expectedAmount <= 0 ||
+    !Number.isFinite(paidAmount) ||
+    Math.abs(paidAmount - expectedAmount) > 0.009
+  ) {
+    throw new Error('Payment amount mismatch or invalid order amount');
   }
 
-  if (!Number.isFinite(paidAmount) || Math.abs(paidAmount - expectedAmount) > 0.009) {
-    throw new Error(`Payment amount mismatch: expected ${expectedAmount}, got ${paidAmount}`);
+  if (!order.uid || typeof order.uid !== 'string') {
+    throw new Error('Invalid order owner');
   }
 
-  // Agar order creation ke waqt creditAmount save hua hai toh wahi use karega,
-  // warna paid amount par 2.5% GST kaat kar net amount credit karega.
   const gstAmount = order.gstAmount !== undefined
     ? roundMoney(order.gstAmount)
     : roundMoney(paidAmount * GST_RATE);
@@ -165,58 +215,92 @@ async function creditWallet(orderId, order, payment) {
     ? roundMoney(order.creditAmount)
     : roundMoney(paidAmount - gstAmount);
 
-  if (!Number.isFinite(netCreditAmount) || netCreditAmount <= 0) {
-    throw new Error('Invalid net credit amount after GST');
+  if (
+    !Number.isFinite(gstAmount) ||
+    gstAmount < 0 ||
+    !Number.isFinite(netCreditAmount) ||
+    netCreditAmount <= 0 ||
+    Math.abs(
+      roundMoney(netCreditAmount + gstAmount) -
+      roundMoney(paidAmount)
+    ) > 0.01
+  ) {
+    throw new Error('Invalid recharge calculation');
   }
 
   const userRef = db.ref(`users/${order.uid}`);
-  const userSnap = await userRef.get();
-  if (!userSnap.exists()) {
-    throw new Error(`Target user not found: ${order.uid}`);
-  }
 
-  // Step 1: Claim order idempotently so double webhook/status calls never double-credit
-  const claimRef = db.ref(`zapupiProcessedOrders/${orderId}`);
-  const claimResult = await claimRef.transaction(current => {
-    if (current) {
-      return; // Already claimed/processed
+  const markerKey = crypto
+    .createHash('sha256')
+    .update(String(orderId))
+    .digest('hex');
+
+  let alreadyCredited = false;
+
+  const userTx = await userRef.transaction(user => {
+    if (!user) return;
+
+    const processed = user.processedZapupiOrders || {};
+
+    if (processed[markerKey]) {
+      return user;
     }
-    return {
-      uid: order.uid,
-      paidAmount: roundMoney(paidAmount),
-      gstAmount,
-      creditedAmount: netCreditAmount,
-      claimedAt: admin.database.ServerValue.TIMESTAMP
+
+    const currentBalance = Number(user.balance || 0);
+
+    if (!Number.isFinite(currentBalance) || currentBalance < 0) {
+      return;
+    }
+
+    user.balance = roundMoney(
+      currentBalance + netCreditAmount
+    );
+
+    user.processedZapupiOrders = {
+      ...processed,
+      [markerKey]: {
+        orderId: String(orderId),
+        amount: netCreditAmount,
+        processedAt: Date.now()
+      }
     };
+
+    return user;
   });
 
-  const alreadyProcessed = !claimResult.committed;
+  if (!userTx.committed || !userTx.snapshot.exists()) {
+    const latest = await userRef.get();
+    const markers =
+      latest.val()?.processedZapupiOrders || {};
 
-  // Step 2: Atomically add netCreditAmount to user's balance if not already credited
-  if (!alreadyProcessed) {
-    const balanceRef = db.ref(`users/${order.uid}/balance`);
-    const balanceTx = await balanceRef.transaction(currentBalance => {
-      return roundMoney(Number(currentBalance || 0) + netCreditAmount);
-    });
+    alreadyCredited = Boolean(markers[markerKey]);
 
-    if (!balanceTx.committed) {
-      throw new Error('Balance transaction did not commit');
+    if (!alreadyCredited) {
+      throw new Error('Wallet credit transaction failed');
     }
+  } else {
+    const markers =
+      userTx.snapshot.val()?.processedZapupiOrders || {};
 
-    await db.ref(`transactions/${order.uid}/zapupi_${orderId}`).set({
-      type: 'deposit',
-      amount: netCreditAmount,
-      grossAmount: roundMoney(paidAmount),
-      gstAmount,
-      description: `ZapUPI Wallet Recharge (2.5% GST: ₹${gstAmount})`,
-      timestamp: admin.database.ServerValue.TIMESTAMP,
-      details: {
-        orderId,
-        txnId: payment.txn_id || '',
-        utr: payment.utr || ''
-      }
-    });
+    alreadyCredited = Boolean(markers[markerKey]);
   }
+
+  await db.ref(
+    `transactions/${order.uid}/zapupi_${markerKey}`
+  ).set({
+    type: 'deposit',
+    amount: netCreditAmount,
+    grossAmount: roundMoney(paidAmount),
+    gstAmount,
+    description:
+      `ZapUPI Wallet Recharge (2.5% GST: ₹${gstAmount})`,
+    timestamp: admin.database.ServerValue.TIMESTAMP,
+    details: {
+      orderId: String(orderId),
+      txnId: String(payment.txn_id || '').slice(0, 100),
+      utr: String(payment.utr || '').slice(0, 100)
+    }
+  });
 
   await db.ref(`zapupiOrders/${orderId}`).update({
     status: 'success',
@@ -224,19 +308,22 @@ async function creditWallet(orderId, order, payment) {
     verifiedAmount: roundMoney(paidAmount),
     gstAmount,
     creditedAmount: netCreditAmount,
-    txnId: payment.txn_id || '',
-    utr: payment.utr || '',
+    txnId: String(payment.txn_id || '').slice(0, 100),
+    utr: String(payment.utr || '').slice(0, 100),
     verifiedAt: admin.database.ServerValue.TIMESTAMP
   });
 
-  return {
-    credited: true,
-    alreadyCredited: alreadyProcessed
-  };
+  return { credited: true, alreadyCredited };
 }
 
 async function processOrder(orderId) {
-  const orderSnap = await db.ref(`zapupiOrders/${orderId}`).get();
+  if (!/^ZP[0-9]{13}[A-F0-9]{10}$/i.test(String(orderId))) {
+    throw new Error('Invalid order ID');
+  }
+
+  const orderSnap = await db
+    .ref(`zapupiOrders/${orderId}`)
+    .get();
 
   if (!orderSnap.exists()) {
     throw new Error('Order not found');
@@ -301,8 +388,6 @@ app.post(
         );
       }
 
-      // Deduction mode: user pays `amount`, 2.5% GST is deducted, `creditAmount` goes to wallet.
-      // (Agar GST extra add karna ho toh `gstAmount = roundMoney(amount * GST_RATE)` aur `gatewayAmount = roundMoney(amount + gstAmount)` kar sakte hain.)
       const gstAmount = roundMoney(amount * GST_RATE);
       const creditAmount = roundMoney(amount - gstAmount);
       const gatewayAmount = roundMoney(amount);
@@ -353,11 +438,29 @@ app.post(
       }
 
       const gateway = await zapupiRequest(CREATE_URL, payload);
-      console.log('ZapUPI create-order response:', JSON.stringify(gateway));
 
-      const paymentUrl = gateway.payment_url || gateway.data?.payment_url || '';
+      const paymentUrl =
+        gateway.payment_url ||
+        gateway.data?.payment_url ||
+        '';
 
-      if (gateway.status !== 'success' || !paymentUrl) {
+      let safePaymentUrl = '';
+
+      try {
+        const parsedPaymentUrl = new URL(paymentUrl);
+
+        if (
+          parsedPaymentUrl.protocol === 'https:' &&
+          (
+            parsedPaymentUrl.hostname === 'pay.zapupi.com' ||
+            parsedPaymentUrl.hostname.endsWith('.zapupi.com')
+          )
+        ) {
+          safePaymentUrl = parsedPaymentUrl.toString();
+        }
+      } catch (_) {}
+
+      if (gateway.status !== 'success' || !safePaymentUrl) {
         await orderRef.update({ status: 'failed' });
 
         return errorResponse(
@@ -369,21 +472,26 @@ app.post(
 
       await orderRef.update({
         status: 'pending',
-        paymentUrl,
-        txnId: gateway.txn_id || ''
+        paymentUrl: safePaymentUrl,
+        txnId: String(gateway.txn_id || '').slice(0, 100)
       });
 
       res.json({
         status: 'success',
         order_id: orderId,
-        payment_url: paymentUrl,
-        paymentUrl,
+        payment_url: safePaymentUrl,
+        paymentUrl: safePaymentUrl,
         gst_amount: gstAmount,
         credit_amount: creditAmount
       });
     } catch (error) {
       console.error('Create order error:', error.message);
-      errorResponse(res, 502, 'Unable to create payment order');
+
+      errorResponse(
+        res,
+        502,
+        'Unable to create payment order'
+      );
     }
   }
 );
@@ -410,152 +518,435 @@ app.get(
       }
 
       const result = await processOrder(orderId);
+
       res.json(result);
     } catch (error) {
       console.error('Status error:', error.message);
-      errorResponse(res, 502, 'Payment verification unavailable');
+
+      errorResponse(
+        res,
+        502,
+        'Payment verification unavailable'
+      );
     }
   }
 );
 
-app.post('/api/payouts/withdraw', authenticate, async (req, res) => {
+async function requireDesignatedAdmin(req, res, next) {
   try {
-    const uid = req.user.uid;
-    const amount = Number(req.body.amount);
-    const upiId = String(req.body.upiId || req.body.accountInfo || '').trim();
-    const withdrawalId = String(req.body.withdrawalId || '').trim();
-    const method = String(req.body.method || 'UPI').trim();
+    const adminSnap = await db
+      .ref('adminConfig/adminUid')
+      .get();
 
-    if (!Number.isFinite(amount) || amount < 10 || amount > 100000) {
-      return errorResponse(res, 400, 'Invalid withdrawal amount');
+    const designatedUid = adminSnap.val();
+
+    if (!designatedUid || req.user.uid !== designatedUid) {
+      return errorResponse(res, 403, 'Admin access required');
     }
 
-    if (!upiId || !upiId.includes('@')) {
-      return errorResponse(res, 400, 'Valid UPI ID is required');
-    }
+    next();
+  } catch (error) {
+    console.error(
+      'Admin authorization lookup failed:',
+      error.message
+    );
 
-    if (!process.env.PAYOUT_API_URL || !process.env.PAYOUT_API_KEY) {
-      return errorResponse(
-        res,
-        501,
-        'Payout gateway credentials are not configured on server'
-      );
-    }
+    return errorResponse(
+      res,
+      503,
+      'Admin authorization unavailable'
+    );
+  }
+}
 
-    const payoutKey = withdrawalId || `WD_${uid}_${Date.now()}`;
-    const claimRef = db.ref(`payoutProcessedWithdrawals/${payoutKey}`);
-    const claimResult = await claimRef.transaction(current => {
-      if (current) {
-        return;
+app.post(
+  '/api/payouts/withdraw',
+  authenticate,
+  requireDesignatedAdmin,
+  async (req, res) => {
+    let withdrawalRef;
+    let withdrawalId = '';
+    let payoutKey = '';
+    let claimed = false;
+
+    try {
+      withdrawalId = String(
+        req.body.withdrawalId || ''
+      ).trim();
+
+      if (!/^[A-Za-z0-9_-]{5,100}$/.test(withdrawalId)) {
+        return errorResponse(
+          res,
+          400,
+          'Valid withdrawal ID is required'
+        );
       }
-      return {
-        uid,
-        amount,
-        upiId,
-        claimedAt: admin.database.ServerValue.TIMESTAMP
+
+      if (
+        !process.env.PAYOUT_API_URL ||
+        !process.env.PAYOUT_API_KEY
+      ) {
+        return errorResponse(
+          res,
+          501,
+          'Payout gateway credentials are not configured on server'
+        );
+      }
+
+      let payoutUrl;
+
+      try {
+        payoutUrl = new URL(process.env.PAYOUT_API_URL);
+
+        if (payoutUrl.protocol !== 'https:') {
+          throw new Error('HTTPS required');
+        }
+      } catch (_) {
+        return errorResponse(
+          res,
+          500,
+          'Payout gateway URL configuration is invalid'
+        );
+      }
+
+      withdrawalRef = db.ref(`withdrawals/${withdrawalId}`);
+
+      const withdrawalSnap = await withdrawalRef.get();
+
+      if (!withdrawalSnap.exists()) {
+        return errorResponse(
+          res,
+          404,
+          'Withdrawal request not found'
+        );
+      }
+
+      const withdrawal = withdrawalSnap.val() || {};
+
+      if (
+        withdrawal.status !== 'pending' ||
+        withdrawal.walletDeducted !== true
+      ) {
+        return errorResponse(
+          res,
+          409,
+          'Withdrawal is not eligible for payout'
+        );
+      }
+
+      if (
+        !withdrawal.userId ||
+        typeof withdrawal.userId !== 'string'
+      ) {
+        return errorResponse(
+          res,
+          400,
+          'Withdrawal owner is invalid'
+        );
+      }
+
+      const amount = Number(
+        withdrawal.netAmount ?? withdrawal.amount
+      );
+
+      const storedAmount = Number(withdrawal.amount);
+
+      if (
+        !Number.isFinite(amount) ||
+        amount < 1 ||
+        amount > 100000 ||
+        !Number.isFinite(storedAmount) ||
+        Math.abs(amount - storedAmount) > 0.009
+      ) {
+        return errorResponse(
+          res,
+          400,
+          'Stored withdrawal amount is invalid'
+        );
+      }
+
+      const methodDetails = withdrawal.methodDetails || {};
+
+      const upiId = String(
+        methodDetails.upiId ||
+        methodDetails.accountInfo ||
+        ''
+      ).trim();
+
+      if (
+        String(
+          methodDetails.methodName ||
+          withdrawal.method ||
+          ''
+        ).toLowerCase().includes('upi')
+      ) {
+        if (!/^[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}$/.test(upiId)) {
+          return errorResponse(
+            res,
+            400,
+            'Stored UPI ID is invalid'
+          );
+        }
+      } else {
+        return errorResponse(
+          res,
+          400,
+          'Only verified UPI payout details are supported'
+        );
+      }
+
+      payoutKey = `WD_${withdrawalId}`;
+
+      const claimRef = db.ref(
+        `payoutProcessedWithdrawals/${withdrawalId}`
+      );
+
+      const claimResult = await claimRef.transaction(current => {
+        if (current) return;
+
+        return {
+          withdrawalId,
+          userId: withdrawal.userId,
+          amount: roundMoney(amount),
+          status: 'processing',
+          initiatedBy: req.user.uid,
+          claimedAt: admin.database.ServerValue.TIMESTAMP
+        };
+      });
+
+      if (!claimResult.committed) {
+        return errorResponse(
+          res,
+          409,
+          'This withdrawal payout has already been initiated'
+        );
+      }
+
+      claimed = true;
+
+      const lockResult = await withdrawalRef.transaction(current => {
+        if (
+          !current ||
+          current.status !== 'pending' ||
+          current.walletDeducted !== true
+        ) {
+          return;
+        }
+
+        current.status = 'processing';
+        current.payoutTransferId = payoutKey;
+        current.payoutInitiatedAt =
+          admin.database.ServerValue.TIMESTAMP;
+        current.processedBy = req.user.uid;
+
+        return current;
+      });
+
+      if (!lockResult.committed) {
+        await claimRef.remove();
+        claimed = false;
+
+        return errorResponse(
+          res,
+          409,
+          'Withdrawal is already being processed'
+        );
+      }
+
+      const headers = {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${process.env.PAYOUT_API_KEY}`
       };
-    });
 
-    if (!claimResult.committed) {
-      return errorResponse(res, 409, 'Withdrawal payout is already being processed');
-    }
+      if (process.env.PAYOUT_CLIENT_ID) {
+        headers['X-Client-Id'] = process.env.PAYOUT_CLIENT_ID;
+      }
 
-    const headers = {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${process.env.PAYOUT_API_KEY}`,
-      'X-Client-Id': process.env.PAYOUT_API_KEY
-    };
+      if (process.env.PAYOUT_SECRET_KEY) {
+        headers['X-Client-Secret'] =
+          process.env.PAYOUT_SECRET_KEY;
+      }
 
-    if (process.env.PAYOUT_SECRET_KEY) {
-      headers['X-Client-Secret'] = process.env.PAYOUT_SECRET_KEY;
-    }
+      let payoutResponse;
 
-    const payoutResponse = await fetch(process.env.PAYOUT_API_URL, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        transfer_id: payoutKey,
-        order_id: payoutKey,
-        uid,
-        amount,
-        upi_id: upiId,
-        vpa: upiId,
-        method,
-        remark: `Tournament withdrawal ${payoutKey}`
-      }),
-      signal: AbortSignal.timeout(15000)
-    });
+      try {
+        payoutResponse = await fetch(payoutUrl.toString(), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            transfer_id: payoutKey,
+            order_id: payoutKey,
+            uid: withdrawal.userId,
+            amount: roundMoney(amount),
+            upi_id: upiId,
+            vpa: upiId,
+            method: 'UPI',
+            remark: `Tournament withdrawal ${withdrawalId}`
+          }),
+          signal: AbortSignal.timeout(15000)
+        });
+      } catch (networkError) {
+        await claimRef.update({
+          status: 'unknown',
+          lastErrorAt: admin.database.ServerValue.TIMESTAMP
+        });
 
-    const payoutData = await payoutResponse.json().catch(() => ({}));
-
-    if (!payoutResponse.ok || payoutData.success === false || payoutData.status === 'error') {
-      await claimRef.remove();
-      if (withdrawalId) {
-        await db.ref(`withdrawals/${withdrawalId}`).update({
-          status: 'failed',
-          failureReason: payoutData.message || 'Payout gateway transfer failed',
+        await withdrawalRef.update({
+          payoutStatus: 'unknown',
           updatedAt: admin.database.ServerValue.TIMESTAMP
         });
+
+        return errorResponse(
+          res,
+          202,
+          'Payout result is pending provider verification; do not retry this withdrawal'
+        );
       }
+
+      const payoutData = await payoutResponse
+        .json()
+        .catch(() => ({}));
+
+      if (
+        !payoutResponse.ok ||
+        payoutData.success === false ||
+        String(payoutData.status || '').toLowerCase() === 'error'
+      ) {
+        await claimRef.update({
+          status: 'review_required',
+          providerMessage: String(
+            payoutData.message || ''
+          ).slice(0, 250)
+        });
+
+        await withdrawalRef.update({
+          payoutStatus: 'review_required',
+          updatedAt: admin.database.ServerValue.TIMESTAMP
+        });
+
+        return errorResponse(
+          res,
+          502,
+          'Payout could not be confirmed. Manual provider reconciliation is required'
+        );
+      }
+
+      const rawStatus = String(
+        payoutData.status ||
+        payoutData.data?.status ||
+        'pending'
+      ).toLowerCase();
+
+      const normalizedStatus = [
+        'success',
+        'successful',
+        'completed',
+        'complete',
+        'paid'
+      ].includes(rawStatus)
+        ? 'completed'
+        : [
+            'failed',
+            'failure',
+            'rejected',
+            'cancelled',
+            'canceled'
+          ].includes(rawStatus)
+          ? 'failed'
+          : 'processing';
+
+      const utr = String(
+        payoutData.utr ||
+        payoutData.data?.utr ||
+        payoutData.rrn ||
+        payoutData.data?.rrn ||
+        ''
+      ).slice(0, 100);
+
+      await Promise.all([
+        claimRef.update({
+          status: normalizedStatus,
+          utr,
+          providerReference: String(
+            payoutData.payout_id ||
+            payoutData.reference_id ||
+            ''
+          ).slice(0, 100),
+          updatedAt: admin.database.ServerValue.TIMESTAMP
+        }),
+
+        withdrawalRef.update({
+          status: normalizedStatus,
+          payoutStatus: normalizedStatus,
+          utr,
+          payoutReference: String(
+            payoutData.payout_id ||
+            payoutData.reference_id ||
+            ''
+          ).slice(0, 100),
+          updatedAt: admin.database.ServerValue.TIMESTAMP,
+
+          ...(normalizedStatus === 'completed'
+            ? {
+                completedAt:
+                  admin.database.ServerValue.TIMESTAMP
+              }
+            : {})
+        })
+      ]);
+
+      return res.json({
+        success: true,
+        status: normalizedStatus,
+        utr
+      });
+    } catch (error) {
+      console.error(
+        'Payout withdraw error:',
+        error.message
+      );
+
+      if (claimed && withdrawalRef) {
+        try {
+          await withdrawalRef.update({
+            payoutStatus: 'review_required',
+            updatedAt: admin.database.ServerValue.TIMESTAMP
+          });
+        } catch (_) {}
+      }
+
       return errorResponse(
         res,
-        502,
-        payoutData.message || 'UPI transfer failed'
+        500,
+        'Unable to process payout; check provider status before retrying'
       );
     }
-
-    const rawStatus = String(
-      payoutData.status || payoutData.data?.status || 'completed'
-    ).toLowerCase();
-    const normalizedPayoutStatus = ['pending', 'processing', 'queued'].includes(rawStatus)
-      ? 'processing'
-      : 'completed';
-
-    const utr =
-      payoutData.utr ||
-      payoutData.data?.utr ||
-      payoutData.rrn ||
-      payoutData.data?.rrn ||
-      payoutData.payout_id ||
-      payoutData.reference_id ||
-      '';
-
-    if (withdrawalId) {
-      await db.ref(`withdrawals/${withdrawalId}`).update({
-        status: normalizedPayoutStatus,
-        utr,
-        payoutResponse: payoutData,
-        updatedAt: admin.database.ServerValue.TIMESTAMP,
-        completedAt: admin.database.ServerValue.TIMESTAMP
-      });
-    }
-
-    return res.json({
-      success: true,
-      status: normalizedPayoutStatus,
-      utr,
-      payout_id: payoutData.payout_id || payoutData.reference_id || payoutKey
-    });
-  } catch (error) {
-    console.error('Payout withdraw error:', error.message);
-    return errorResponse(res, 502, 'Unable to process UPI payout');
   }
-});
+);
 
 app.post('/api/zapupi/webhook', async (req, res) => {
-  const orderId = String(req.body.order_id || req.body.orderId || '');
+  const orderId = String(
+    req.body.order_id ||
+    req.body.orderId ||
+    ''
+  );
 
-  if (!orderId) {
+  if (!/^ZP[0-9]{13}[A-F0-9]{10}$/i.test(orderId)) {
     return res.status(200).json({ status: 'ok' });
   }
 
   try {
-    const snap = await db.ref(`zapupiOrders/${orderId}`).get();
+    const snap = await db
+      .ref(`zapupiOrders/${orderId}`)
+      .get();
 
     if (snap.exists()) {
       await processOrder(orderId);
     } else {
-      console.warn('Webhook received for unknown orderId:', orderId);
+      console.warn(
+        'Webhook received for unknown orderId:',
+        orderId
+      );
     }
   } catch (error) {
     console.error('Webhook error:', error.message);
@@ -564,11 +955,31 @@ app.post('/api/zapupi/webhook', async (req, res) => {
   res.status(200).json({ status: 'ok' });
 });
 
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+
+  if (err && err.message === 'Origin not allowed') {
+    return errorResponse(res, 403, 'Origin not allowed');
+  }
+
+  console.error(
+    'Unhandled request error:',
+    err && err.message
+      ? err.message
+      : 'Unknown error'
+  );
+
+  return errorResponse(
+    res,
+    500,
+    'Internal server error'
+  );
+});
+
 const PORT = process.env.PORT || 8080;
 
 app.listen(PORT, () => {
-  console.log(`ZapUPI backend running on port ${PORT}`);
+  console.log(
+    `ZapUPI backend running on port ${PORT}`
+  );
 });
-```[cite: 12]
-
-Kya aap withdrawal (`/api/payouts/withdraw`) par bhi 2.5% GST/fee kaatna chahte hain ya sirf deposit/recharge par?
