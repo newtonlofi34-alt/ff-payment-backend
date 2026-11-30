@@ -30,20 +30,6 @@ admin.initializeApp({
 
 const db = admin.database();
 const app = express();
-// Temporary request debugging
-app.use((req, res, next) => {
-  console.log(
-    `[REQUEST] ${new Date().toISOString()} ${req.method} ${req.path}`,
-    'Origin:',
-    req.headers.origin || 'No Origin'
-  );
-
-  res.on('finish', () => {
-    console.log(`[RESPONSE] ${req.method} ${req.path} - ${res.statusCode}`);
-  });
-
-  next();
-});
 
 if (process.env.TRUST_PROXY === 'true') {
   app.set('trust proxy', 1);
@@ -192,7 +178,9 @@ async function verifyPayment(orderId) {
   });
 
   if (result.status !== 'success' || !result.data) {
-    throw new Error(result.message || 'Payment verification failed');
+    throw new Error(
+      result.message || 'Payment verification failed'
+    );
   }
 
   return result.data;
@@ -214,7 +202,9 @@ async function creditWallet(orderId, order, payment) {
     !Number.isFinite(paidAmount) ||
     Math.abs(paidAmount - expectedAmount) > 0.009
   ) {
-    throw new Error('Payment amount mismatch or invalid order amount');
+    throw new Error(
+      'Payment amount mismatch or invalid order amount'
+    );
   }
 
   if (!order.uid || typeof order.uid !== 'string') {
@@ -262,7 +252,10 @@ async function creditWallet(orderId, order, payment) {
 
     const currentBalance = Number(user.balance || 0);
 
-    if (!Number.isFinite(currentBalance) || currentBalance < 0) {
+    if (
+      !Number.isFinite(currentBalance) ||
+      currentBalance < 0
+    ) {
       return;
     }
 
@@ -284,6 +277,7 @@ async function creditWallet(orderId, order, payment) {
 
   if (!userTx.committed || !userTx.snapshot.exists()) {
     const latest = await userRef.get();
+
     const markers =
       latest.val()?.processedZapupiOrders || {};
 
@@ -381,6 +375,10 @@ async function processOrder(orderId) {
 app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
 });
+
+/* ================================
+   CREATE PAYMENT ORDER
+================================ */
 
 app.post(
   '/api/payments/create-order',
@@ -480,7 +478,8 @@ app.post(
         return errorResponse(
           res,
           502,
-          gateway.message || 'ZapUPI payment link was not received'
+          gateway.message ||
+          'ZapUPI payment link was not received'
         );
       }
 
@@ -509,6 +508,10 @@ app.post(
     }
   }
 );
+
+/* ================================
+   PAYMENT STATUS
+================================ */
 
 app.get(
   '/api/payments/:orderId/status',
@@ -546,6 +549,210 @@ app.get(
   }
 );
 
+/* =========================================
+   USER WITHDRAWAL REQUEST
+   Firebase Admin SDK handles wallet updates
+========================================= */
+
+app.post(
+  '/api/withdrawals/request',
+  authenticate,
+  async (req, res) => {
+    try {
+      const uid = req.user.uid;
+
+      const amount = Number(req.body.amount);
+      const upiId = String(req.body.upiId || '').trim();
+
+      const method = String(req.body.method || '').trim();
+
+      if (
+        !Number.isFinite(amount) ||
+        amount < 1 ||
+        amount > 100000 ||
+        Math.round(amount * 100) !== amount * 100
+      ) {
+        return errorResponse(
+          res,
+          400,
+          'Enter a valid withdrawal amount'
+        );
+      }
+
+      if (
+        !/^[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}$/.test(upiId)
+      ) {
+        return errorResponse(
+          res,
+          400,
+          'Enter a valid UPI ID'
+        );
+      }
+
+      if (!['Phone Pay', 'Paytm'].includes(method)) {
+        return errorResponse(
+          res,
+          400,
+          'Unsupported withdrawal method'
+        );
+      }
+
+      const settingsSnap = await db
+        .ref('appSettings/minWithdraw')
+        .get();
+
+      const minWithdraw = Number(settingsSnap.val() || 10);
+
+      if (amount < minWithdraw) {
+        return errorResponse(
+          res,
+          400,
+          `Minimum withdrawal is ₹${minWithdraw}`
+        );
+      }
+
+      const walletRef = db.ref(`users/${uid}`);
+
+      const walletTx = await walletRef.transaction(profile => {
+        if (!profile || typeof profile !== 'object') return;
+
+        const winningCash = Number(profile.winningCash || 0);
+        const balance = Number(profile.balance || 0);
+
+        if (
+          !Number.isFinite(winningCash) ||
+          winningCash < amount ||
+          !Number.isFinite(balance) ||
+          balance < amount
+        ) {
+          return;
+        }
+
+        profile.winningCash = roundMoney(
+          winningCash - amount
+        );
+
+        profile.balance = roundMoney(
+          balance - amount
+        );
+
+        return profile;
+      });
+
+      if (!walletTx.committed) {
+        return errorResponse(
+          res,
+          400,
+          'Insufficient winning balance or user profile unavailable'
+        );
+      }
+
+      const gstPercent = 2.5;
+      const gstAmount = roundMoney(amount * gstPercent / 100);
+      const netAmount = roundMoney(amount - gstAmount);
+
+      const withdrawalRef = db.ref('withdrawals').push();
+      const transactionRef = db.ref(`transactions/${uid}`).push();
+
+      const now = admin.database.ServerValue.TIMESTAMP;
+      const profile = walletTx.snapshot.val() || {};
+
+      const updates = {};
+
+      updates[`withdrawals/${withdrawalRef.key}`] = {
+        userId: uid,
+        userName: String(
+          profile.displayName ||
+          req.user.name ||
+          req.user.email ||
+          'User'
+        ).slice(0, 100),
+
+        userEmail: String(req.user.email || 'N/A').slice(0, 150),
+
+        amount: netAmount,
+        requestedAmount: amount,
+        gstPercent,
+        gstAmount,
+        netAmount,
+
+        method: 'UPI',
+
+        methodDetails: {
+          methodName: 'UPI',
+          providerName: method,
+          accountInfo: upiId,
+          upiId
+        },
+
+        walletDeducted: true,
+        status: 'pending',
+        requestTimestamp: now
+      };
+
+      updates[`transactions/${uid}/${transactionRef.key}`] = {
+        type: 'withdraw_request',
+        amount: -amount,
+        description:
+          `Withdrawal request via ${method} | Net ₹${netAmount.toFixed(2)} (fee ₹${gstAmount.toFixed(2)})`,
+        timestamp: now,
+        withdrawalId: withdrawalRef.key,
+        requestedAmount: amount,
+        gstPercent,
+        gstAmount,
+        netAmount
+      };
+
+      try {
+        await db.ref().update(updates);
+      } catch (writeError) {
+        // Refund the wallet if saving the request fails.
+        await walletRef.transaction(profileNow => {
+          if (!profileNow) return;
+
+          profileNow.winningCash = roundMoney(
+            Number(profileNow.winningCash || 0) + amount
+          );
+
+          profileNow.balance = roundMoney(
+            Number(profileNow.balance || 0) + amount
+          );
+
+          return profileNow;
+        });
+
+        throw writeError;
+      }
+
+      return res.json({
+        success: true,
+        withdrawalId: withdrawalRef.key,
+        requestedAmount: amount,
+        gstAmount,
+        netAmount,
+        winningCash: Number(profile.winningCash || 0),
+        balance: Number(profile.balance || 0)
+      });
+
+    } catch (error) {
+      console.error(
+        'Create withdrawal request error:',
+        error.message
+      );
+
+      return errorResponse(
+        res,
+        500,
+        'Unable to submit withdrawal request. Please try again.'
+      );
+    }
+  }
+);
+
+/* =========================================
+   ADMIN AUTHORIZATION
+========================================= */
+
 async function requireDesignatedAdmin(req, res, next) {
   try {
     const adminSnap = await db
@@ -555,10 +762,15 @@ async function requireDesignatedAdmin(req, res, next) {
     const designatedUid = adminSnap.val();
 
     if (!designatedUid || req.user.uid !== designatedUid) {
-      return errorResponse(res, 403, 'Admin access required');
+      return errorResponse(
+        res,
+        403,
+        'Admin access required'
+      );
     }
 
     next();
+
   } catch (error) {
     console.error(
       'Admin authorization lookup failed:',
@@ -573,11 +785,16 @@ async function requireDesignatedAdmin(req, res, next) {
   }
 }
 
+/* =========================================
+   ADMIN PAYOUT
+========================================= */
+
 app.post(
   '/api/payouts/withdraw',
   authenticate,
   requireDesignatedAdmin,
   async (req, res) => {
+
     let withdrawalRef;
     let withdrawalId = '';
     let payoutKey = '';
@@ -615,6 +832,7 @@ app.post(
         if (payoutUrl.protocol !== 'https:') {
           throw new Error('HTTPS required');
         }
+
       } catch (_) {
         return errorResponse(
           res,
@@ -694,7 +912,9 @@ app.post(
           ''
         ).toLowerCase().includes('upi')
       ) {
-        if (!/^[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}$/.test(upiId)) {
+        if (
+          !/^[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}$/.test(upiId)
+        ) {
           return errorResponse(
             res,
             400,
@@ -799,6 +1019,7 @@ app.post(
           }),
           signal: AbortSignal.timeout(15000)
         });
+
       } catch (networkError) {
         await claimRef.update({
           status: 'unknown',
@@ -914,6 +1135,7 @@ app.post(
         status: normalizedStatus,
         utr
       });
+
     } catch (error) {
       console.error(
         'Payout withdraw error:',
@@ -937,6 +1159,10 @@ app.post(
     }
   }
 );
+
+/* =========================================
+   ZAPUPI WEBHOOK
+========================================= */
 
 app.post('/api/zapupi/webhook', async (req, res) => {
   const orderId = String(
@@ -962,6 +1188,7 @@ app.post('/api/zapupi/webhook', async (req, res) => {
         orderId
       );
     }
+
   } catch (error) {
     console.error('Webhook error:', error.message);
   }
@@ -969,11 +1196,19 @@ app.post('/api/zapupi/webhook', async (req, res) => {
   res.status(200).json({ status: 'ok' });
 });
 
+/* =========================================
+   ERROR HANDLER
+========================================= */
+
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
 
   if (err && err.message === 'Origin not allowed') {
-    return errorResponse(res, 403, 'Origin not allowed');
+    return errorResponse(
+      res,
+      403,
+      'Origin not allowed'
+    );
   }
 
   console.error(
@@ -989,6 +1224,10 @@ app.use((err, req, res, next) => {
     'Internal server error'
   );
 });
+
+/* =========================================
+   START SERVER
+========================================= */
 
 const PORT = process.env.PORT || 8080;
 
