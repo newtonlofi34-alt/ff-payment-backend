@@ -89,6 +89,20 @@ app.use('/api/', rateLimit({
   windowMs: 60000,
   limit: 60
 }));
+// REQUEST LOGGER - Render Logs
+app.use((req, res, next) => {
+console.log(
+"[API REQUEST] ${new Date().toISOString()} ${req.method} ${req.originalUrl}"
+);
+
+res.on('finish', () => {
+console.log(
+"[API RESPONSE] ${req.method} ${req.originalUrl} - Status: ${res.statusCode}"
+);
+});
+
+next();
+});
 
 const CREATE_URL = 'https://pay.zapupi.com/api/create-order';
 const STATUS_URL = 'https://pay.zapupi.com/api/order-status';
