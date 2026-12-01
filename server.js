@@ -635,6 +635,11 @@ app.post(
 
         return profile;
       });
+      console.log('[WALLET TRANSACTION RESULT]', {
+  committed: walletTx.committed,
+  snapshotExists: walletTx.snapshot.exists(),
+  walletAfter: walletTx.snapshot.val()
+});
 
       if (!walletTx.committed) {
         const latestSnap = await walletRef.get();
