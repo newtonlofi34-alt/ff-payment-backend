@@ -785,6 +785,168 @@ async function requireDesignatedAdmin(req, res, next) {
   }
 }
 
+// Secure withdrawal request with diagnostic logging
+app.post('/api/withdrawals/request', authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const amount = Number(req.body.amount);
+    const upiId = String(req.body.upiId || '').trim();
+    const method = String(req.body.method || '').trim();
+
+    if (!Number.isFinite(amount) || amount < 10 ||
+        amount > 100000 ||
+        Math.round(amount * 100) !== amount * 100) {
+      return errorResponse(res, 400, 'Invalid withdrawal amount');
+    }
+
+    if (!/^[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}$/.test(upiId)) {
+      return errorResponse(res, 400, 'Invalid UPI ID');
+    }
+
+    if (!['Phone Pay', 'Paytm'].includes(method)) {
+      return errorResponse(res, 400, 'Invalid withdrawal method');
+    }
+
+    const walletRef = db.ref(`users/${uid}`);
+    const profileSnap = await walletRef.get();
+    const profileData = profileSnap.val();
+
+    console.info('[withdrawal-check]', {
+      uidPrefix: uid.substring(0, 8),
+      profileExists: profileSnap.exists(),
+      projectId: serviceAccount.project_id,
+      winningCash: profileData?.winningCash ?? null,
+      balance: profileData?.balance ?? null,
+      requestedAmount: amount
+    });
+
+    if (!profileData || typeof profileData !== 'object') {
+      return errorResponse(res, 404, 'User profile not found');
+    }
+
+    const walletTx = await walletRef.transaction(profile => {
+      if (!profile || typeof profile !== 'object') return;
+
+      const winningCash = Number(profile.winningCash || 0);
+      const balance = Number(profile.balance || 0);
+
+      if (!Number.isFinite(winningCash) ||
+          !Number.isFinite(balance) ||
+          winningCash < amount ||
+          balance < amount) {
+        return;
+      }
+
+      profile.winningCash = roundMoney(winningCash - amount);
+      profile.balance = roundMoney(balance - amount);
+
+      return profile;
+    });
+
+    if (!walletTx.committed) {
+      const latest = walletTx.snapshot.val();
+
+      console.error('[withdrawal-rejected]', {
+        uidPrefix: uid.substring(0, 8),
+        winningCash: latest?.winningCash ?? null,
+        balance: latest?.balance ?? null,
+        requestedAmount: amount
+      });
+
+      return errorResponse(res, 400, 'Withdrawal wallet check failed');
+    }
+
+    const gstPercent = 2.5;
+    const gstAmount = roundMoney(amount * gstPercent / 100);
+    const netAmount = roundMoney(amount - gstAmount);
+
+    const withdrawalRef = db.ref('withdrawals').push();
+    const transactionRef = db.ref(`transactions/${uid}`).push();
+    const now = admin.database.ServerValue.TIMESTAMP;
+    const updatedProfile = walletTx.snapshot.val() || {};
+
+    const updates = {};
+
+    updates[`withdrawals/${withdrawalRef.key}`] = {
+      userId: uid,
+      userName: String(updatedProfile.displayName || 'User').slice(0, 100),
+      userEmail: String(req.user.email || 'N/A').slice(0, 150),
+      amount: netAmount,
+      requestedAmount: amount,
+      gstPercent,
+      gstAmount,
+      netAmount,
+      method: 'UPI',
+      methodDetails: {
+        methodName: 'UPI',
+        providerName: method,
+        accountInfo: upiId,
+        upiId
+      },
+      walletDeducted: true,
+      status: 'pending',
+      requestTimestamp: now
+    };
+
+    updates[`transactions/${uid}/${transactionRef.key}`] = {
+      type: 'withdraw_request',
+      amount: -amount,
+      description: `Withdrawal via ${method}`,
+      timestamp: now,
+      withdrawalId: withdrawalRef.key,
+      requestedAmount: amount,
+      gstPercent,
+      gstAmount,
+      netAmount
+    };
+
+    try {
+      await db.ref().update(updates);
+    } catch (writeError) {
+      await walletRef.transaction(profile => {
+        if (!profile) return;
+
+        profile.winningCash = roundMoney(
+          Number(profile.winningCash || 0) + amount
+        );
+
+        profile.balance = roundMoney(
+          Number(profile.balance || 0) + amount
+        );
+
+        return profile;
+      });
+
+      throw writeError;
+    }
+
+    console.info('[withdrawal-success]', {
+      uidPrefix: uid.substring(0, 8),
+      withdrawalId: withdrawalRef.key,
+      amount
+    });
+
+    return res.json({
+      success: true,
+      withdrawalId: withdrawalRef.key,
+      requestedAmount: amount,
+      gstAmount,
+      netAmount,
+      winningCash: Number(updatedProfile.winningCash || 0),
+      balance: Number(updatedProfile.balance || 0)
+    });
+
+  } catch (error) {
+    console.error('[withdrawal-error]', error);
+    return errorResponse(
+      res,
+      500,
+      'Unable to submit withdrawal request'
+    );
+  }
+});
+
+
 /* =========================================
    ADMIN PAYOUT
 ========================================= */
