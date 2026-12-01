@@ -31,9 +31,8 @@ admin.initializeApp({
 const db = admin.database();
 const app = express();
 
-if (process.env.TRUST_PROXY === 'true') {
-  app.set('trust proxy', 1);
-}
+// Render proxy configuration
+app.set('trust proxy', 1);
 
 const allowedOrigins = (process.env.FRONTEND_ORIGINS || '')
   .split(',')
