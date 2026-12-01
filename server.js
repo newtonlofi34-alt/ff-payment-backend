@@ -547,7 +547,6 @@ app.get(
     }
   }
 );
-
 /* =========================================
    USER WITHDRAWAL REQUEST - FIXED
 ========================================= */
@@ -615,11 +614,33 @@ app.post(
         return errorResponse(res, 404, 'User profile not found');
       }
 
+      // MODIFIED TRANSACTION DIAGNOSTIC BLOCK
       const walletTx = await walletRef.transaction(profile => {
-        if (!profile || typeof profile !== 'object') return;
+        console.log('[TRANSACTION CALLBACK]', {
+          profile,
+          profileExists: !!profile,
+          winningCash: profile?.winningCash,
+          balance: profile?.balance,
+          amount
+        });
+
+        if (!profile || typeof profile !== 'object') {
+          console.error('[TRANSACTION ABORTED] Invalid profile');
+          return;
+        }
 
         const winningCash = Number(profile.winningCash);
         const balance = Number(profile.balance);
+
+        console.log('[TRANSACTION VALIDATION]', {
+          winningCash,
+          balance,
+          amount,
+          winningValid: Number.isFinite(winningCash),
+          balanceValid: Number.isFinite(balance),
+          winningEnough: winningCash >= amount,
+          balanceEnough: balance >= amount
+        });
 
         if (
           !Number.isFinite(winningCash) ||
@@ -627,19 +648,22 @@ app.post(
           winningCash < amount ||
           balance < amount
         ) {
+          console.error('[TRANSACTION ABORTED] Balance validation failed');
           return;
         }
 
-        profile.winningCash = roundMoney(winningCash - amount);
-        profile.balance = roundMoney(balance - amount);
-
-        return profile;
+        return {
+          ...profile,
+          winningCash: roundMoney(winningCash - amount),
+          balance: roundMoney(balance - amount)
+        };
       });
+
       console.log('[WALLET TRANSACTION RESULT]', {
-  committed: walletTx.committed,
-  snapshotExists: walletTx.snapshot.exists(),
-  walletAfter: walletTx.snapshot.val()
-});
+        committed: walletTx.committed,
+        snapshotExists: walletTx.snapshot.exists(),
+        walletAfter: walletTx.snapshot.val()
+      });
 
       if (!walletTx.committed) {
         const latestSnap = await walletRef.get();
@@ -759,7 +783,6 @@ app.post(
     }
   }
 );
-
 /* =========================================
    ADMIN AUTHORIZATION
 ========================================= */
