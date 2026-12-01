@@ -616,48 +616,56 @@ app.post(
 
       // MODIFIED TRANSACTION DIAGNOSTIC BLOCK
       const walletTx = await walletRef.transaction(profile => {
-        console.log('[TRANSACTION CALLBACK]', {
-          profile,
-          profileExists: !!profile,
-          winningCash: profile?.winningCash,
-          balance: profile?.balance,
-          amount
-        });
 
-        if (!profile || typeof profile !== 'object') {
-          console.error('[TRANSACTION ABORTED] Invalid profile');
-          return;
-        }
+  // Firebase transaction ka initial callback null de sakta hai.
+  // Pehle se read ki hui profile ko fallback ke roop mein use karein.
+  const currentProfile =
+    profile && typeof profile === 'object'
+      ? profile
+      : before;
 
-        const winningCash = Number(profile.winningCash);
-        const balance = Number(profile.balance);
+  console.log('[TRANSACTION CALLBACK]', {
+    profileReceived: !!profile,
+    usingPreviousSnapshot: !profile,
+    winningCash: currentProfile?.winningCash,
+    balance: currentProfile?.balance,
+    amount
+  });
 
-        console.log('[TRANSACTION VALIDATION]', {
-          winningCash,
-          balance,
-          amount,
-          winningValid: Number.isFinite(winningCash),
-          balanceValid: Number.isFinite(balance),
-          winningEnough: winningCash >= amount,
-          balanceEnough: balance >= amount
-        });
+  if (!currentProfile || typeof currentProfile !== 'object') {
+    console.error('[TRANSACTION ABORTED] Invalid profile');
+    return;
+  }
 
-        if (
-          !Number.isFinite(winningCash) ||
-          !Number.isFinite(balance) ||
-          winningCash < amount ||
-          balance < amount
-        ) {
-          console.error('[TRANSACTION ABORTED] Balance validation failed');
-          return;
-        }
+  const winningCash = Number(currentProfile.winningCash);
+  const balance = Number(currentProfile.balance);
 
-        return {
-          ...profile,
-          winningCash: roundMoney(winningCash - amount),
-          balance: roundMoney(balance - amount)
-        };
-      });
+  console.log('[TRANSACTION VALIDATION]', {
+    winningCash,
+    balance,
+    amount,
+    winningValid: Number.isFinite(winningCash),
+    balanceValid: Number.isFinite(balance),
+    winningEnough: winningCash >= amount,
+    balanceEnough: balance >= amount
+  });
+
+  if (
+    !Number.isFinite(winningCash) ||
+    !Number.isFinite(balance) ||
+    winningCash < amount ||
+    balance < amount
+  ) {
+    console.error('[TRANSACTION ABORTED] Balance validation failed');
+    return;
+  }
+
+  return {
+    ...currentProfile,
+    winningCash: roundMoney(winningCash - amount),
+    balance: roundMoney(balance - amount)
+  };
+});
 
       console.log('[WALLET TRANSACTION RESULT]', {
         committed: walletTx.committed,
