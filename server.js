@@ -1,4 +1,4 @@
-PASTE THIS BLOCK IN server.js BEFORE THE "ERROR HANDLER" SECTION.
+
 
 /* =========================================
    SECURE TOURNAMENT JOIN (SERVER-SIDE WALLET)
