@@ -31,6 +31,7 @@ admin.initializeApp({
 const db = admin.database();
 const app = express();
 
+// Only trust the proxy when explicitly configured by the hosting platform.
 if (process.env.TRUST_PROXY === 'true') app.set('trust proxy', 1);
 
 const allowedOrigins = (process.env.FRONTEND_ORIGINS || '')
@@ -75,7 +76,7 @@ const STATUS_URL = 'https://pay.zapupi.com/api/order-status';
 const BASE_URL = process.env.PUBLIC_BASE_URL.replace(/\/$/, '');
 const RETURN_URL = process.env.APP_RETURN_URL || '';
 
-const GST_RATE = 0.025;
+const GST_RATE = 0.025; // 2.5% GST
 
 function roundMoney(value) {
   return Number(Number(value).toFixed(2));
@@ -153,12 +154,20 @@ async function verifyPayment(orderId) {
 
 async function creditWallet(orderId, order, payment) {
   const expectedAmount = Number(order.amount);
-  const paidAmount = payment.amount !== undefined && payment.amount !== null && payment.amount !== ''
-    ? Number(payment.amount)
-    : expectedAmount;
 
-  if (!Number.isFinite(expectedAmount) || expectedAmount <= 0 ||
-      !Number.isFinite(paidAmount) || Math.abs(paidAmount - expectedAmount) > 0.009) {
+  const paidAmount =
+    payment.amount !== undefined &&
+    payment.amount !== null &&
+    payment.amount !== ''
+      ? Number(payment.amount)
+      : expectedAmount;
+
+  if (
+    !Number.isFinite(expectedAmount) ||
+    expectedAmount <= 0 ||
+    !Number.isFinite(paidAmount) ||
+    Math.abs(paidAmount - expectedAmount) > 0.009
+  ) {
     throw new Error('Payment amount mismatch or invalid order amount');
   }
 
@@ -174,23 +183,36 @@ async function creditWallet(orderId, order, payment) {
     ? roundMoney(order.creditAmount)
     : roundMoney(paidAmount - gstAmount);
 
-  if (!Number.isFinite(gstAmount) || gstAmount < 0 ||
-      !Number.isFinite(netCreditAmount) || netCreditAmount <= 0 ||
-      Math.abs(roundMoney(netCreditAmount + gstAmount) - roundMoney(paidAmount)) > 0.01) {
+  if (
+    !Number.isFinite(gstAmount) ||
+    gstAmount < 0 ||
+    !Number.isFinite(netCreditAmount) ||
+    netCreditAmount <= 0 ||
+    Math.abs(roundMoney(netCreditAmount + gstAmount) - roundMoney(paidAmount)) > 0.01
+  ) {
     throw new Error('Invalid recharge calculation');
   }
 
   const userRef = db.ref(`users/${order.uid}`);
-  const markerKey = crypto.createHash('sha256').update(String(orderId)).digest('hex');
+
+  const markerKey = crypto
+    .createHash('sha256')
+    .update(String(orderId))
+    .digest('hex');
+
   let alreadyCredited = false;
 
+  // Balance increment and per-order idempotency marker are committed in ONE
+  // transaction on the user's record. A retry cannot credit the same order twice.
   const userTx = await userRef.transaction(user => {
     if (!user) return;
 
     const processed = user.processedZapupiOrders || {};
+
     if (processed[markerKey]) return user;
 
     const currentBalance = Number(user.balance || 0);
+
     if (!Number.isFinite(currentBalance) || currentBalance < 0) return;
 
     user.balance = roundMoney(currentBalance + netCreditAmount);
@@ -210,6 +232,7 @@ async function creditWallet(orderId, order, payment) {
   if (!userTx.committed || !userTx.snapshot.exists()) {
     const latest = await userRef.get();
     const markers = latest.val()?.processedZapupiOrders || {};
+
     alreadyCredited = Boolean(markers[markerKey]);
 
     if (!alreadyCredited) {
@@ -220,6 +243,7 @@ async function creditWallet(orderId, order, payment) {
     alreadyCredited = Boolean(markers[markerKey]);
   }
 
+  // Stable transaction key makes transaction-history writes idempotent too.
   await db.ref(`transactions/${order.uid}/zapupi_${markerKey}`).set({
     type: 'deposit',
     amount: netCreditAmount,
@@ -293,469 +317,283 @@ async function processOrder(orderId) {
     credited: false
   };
 }
-// Tournament Join API — keep this AFTER `app`, `db`, and `authenticate` are declared.
-app.post('/api/tournaments/:tournamentId/join', authenticate, async (req, res) => {
-  const uid = req.user.uid;
-  const tournamentId = String(req.params.tournamentId || '').trim();
-  const username = String(req.body.username || req.user.name || req.user.email || 'Player').trim().slice(0, 60);
-  const gameUid = String(req.body.gameUid || '').trim().slice(0, 30);
-  const teammates = Array.isArray(req.body.teammates) ? req.body.teammates : [];
-  const selectedSlots = Array.isArray(req.body.selectedSlots)
-    ? [...new Set(req.body.selectedSlots.map(x => String(x).trim()).filter(Boolean))]
-    : [];
-
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(tournamentId)) {
-    return errorResponse(res, 400, 'Invalid tournament ID');
-  }
-  if (!username || !gameUid || !/^[0-9]{5,20}$/.test(gameUid)) {
-    return errorResponse(res, 400, 'Enter a valid player name and Free Fire UID');
-  }
-  if (teammates.length > 3 || teammates.some(p => !p || typeof p !== 'object')) {
-    return errorResponse(res, 400, 'Invalid teammate details');
-  }
-  const teamSize = teammates.length + 1;
-  const cleanTeammates = teammates.map(p => ({
-    username: String(p.username || p.name || '').trim().slice(0, 60),
-    gameUid: String(p.gameUid || p.uid || '').trim().slice(0, 30)
-  }));
-  if (cleanTeammates.some(p => !p.username || !/^[0-9]{5,20}$/.test(p.gameUid))) {
-    return errorResponse(res, 400, 'Enter valid teammate names and Free Fire UIDs');
-  }
-
-  const tournamentRef = db.ref(`tournaments/${tournamentId}`);
-  const userRef = db.ref(`users/${uid}`);
-  let chargedAmount = 0;
-  let walletDebited = false;
-  let registrationCommitted = false;
-  let tournamentData = null;
-
-  try {
-    const tournamentSnap = await tournamentRef.get();
-    if (!tournamentSnap.exists()) return errorResponse(res, 404, 'Tournament not found');
-    tournamentData = tournamentSnap.val() || {};
-    if (String(tournamentData.status || '').toLowerCase() !== 'upcoming') {
-      return errorResponse(res, 400, 'This tournament is not open for joining');
-    }
-
-    const entryFee = Number(tournamentData.entryFee || 0);
-    if (!Number.isFinite(entryFee) || entryFee < 0) {
-      return errorResponse(res, 400, 'Tournament entry fee is invalid');
-    }
-
-    // Existing tournament format: entryFee is charged per team member.
-    chargedAmount = roundMoney(entryFee * teamSize);
-
-    if (selectedSlots.length && selectedSlots.length !== Number(tournamentData.slotsPerEntry || selectedSlots.length)) {
-      return errorResponse(res, 400, 'Select the required number of slots');
-    }
-    if (new Set(selectedSlots).size !== selectedSlots.length) {
-      return errorResponse(res, 400, 'Duplicate slot selection');
-    }
-
-    // Read the authenticated user's exact RTDB profile first for clear diagnostics.
-    // Wallet balance is read only from users/{verified Firebase UID}; never trust client balance.
-    const profileBeforeSnap = await userRef.get();
-    const profileBefore = profileBeforeSnap.val();
-
-    if (!profileBeforeSnap.exists() || !profileBefore || typeof profileBefore !== 'object') {
-      console.error('[tournament-join] user profile missing', {
-        uidPrefix: String(uid).slice(0, 8),
-        databaseProject: serviceAccount.project_id || 'unknown'
-      });
-      return errorResponse(res, 404, 'Wallet profile not found for this login. Please log out and log in again.');
-    }
-
-    const observedBalance = Number(profileBefore.balance);
-
-    console.info('[tournament-join-check]', {
-      uidPrefix: String(uid).slice(0, 8),
-      profileUidMatches: !profileBefore.uid || profileBefore.uid === uid,
-      balance: Number.isFinite(observedBalance) ? observedBalance : null,
-      entryFee,
-      teamSize,
-      chargedAmount,
-      databaseProject: serviceAccount.project_id || 'unknown'
-    });
-
-    if (profileBefore.uid && profileBefore.uid !== uid) {
-      return errorResponse(res, 409, 'Login profile UID mismatch. Please log out and log in again.');
-    }
-    if (!Number.isFinite(observedBalance) || observedBalance < 0) {
-      return errorResponse(res, 409, 'Wallet balance data is invalid. Please contact support.');
-    }
-    if (observedBalance < chargedAmount) {
-      return errorResponse(res, 400, `Insufficient wallet balance. Backend sees ₹${roundMoney(observedBalance).toFixed(2)}; required ₹${chargedAmount.toFixed(2)}.`);
-    }
-
-    // Debit and duplicate-join marker are committed together on the user record.
-    const debitTx = await userRef.transaction(profile => {
-      if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return;
-
-      profile.joinedTournaments = profile.joinedTournaments || {};
-      profile.tournamentJoinDebits = profile.tournamentJoinDebits || {};
-
-      if (profile.joinedTournaments[tournamentId] || profile.tournamentJoinDebits[tournamentId]) return;
-
-      const balance = Number(profile.balance);
-      if (!Number.isFinite(balance) || balance < chargedAmount) return;
-
-      profile.balance = roundMoney(balance - chargedAmount);
-      profile.joinedTournaments[tournamentId] = true;
-      profile.tournamentJoinDebits[tournamentId] = {
-        amount: chargedAmount,
-        status: 'debited',
-        createdAt: Date.now()
-      };
-
-      return profile;
-    });
-
-    if (!debitTx.committed) {
-      const latest = debitTx.snapshot?.val() || {};
-
-      if (latest.joinedTournaments?.[tournamentId] || latest.tournamentJoinDebits?.[tournamentId]) {
-        return errorResponse(res, 409, 'You have already joined this tournament');
-      }
-
-      const latestBalance = Number(latest.balance);
-
-      return errorResponse(res, 409,
-        Number.isFinite(latestBalance) && latestBalance < chargedAmount
-          ? `Insufficient wallet balance. Current backend balance ₹${roundMoney(latestBalance).toFixed(2)}; required ₹${chargedAmount.toFixed(2)}.`
-          : 'Wallet update conflict. Please refresh your wallet and try again.');
-    }
-
-    walletDebited = true;
-
-    // Reserve registration and slots atomically within this tournament record.
-    const registrationTx = await tournamentRef.transaction(current => {
-      if (!current || String(current.status || '').toLowerCase() !== 'upcoming') return;
-
-      current.registeredPlayers = current.registeredPlayers || {};
-      current.slots = current.slots || {};
-
-      if (current.registeredPlayers[uid]) return;
-
-      const maxPlayers = Number(current.maxPlayers || 0);
-      const registeredCount = Object.keys(current.registeredPlayers).length;
-
-      if (maxPlayers > 0 && registeredCount >= maxPlayers) return;
-
-      if (selectedSlots.length) {
-        for (const slot of selectedSlots) {
-          const existing = current.slots[slot];
-          if (existing && existing !== uid) return;
-        }
-        for (const slot of selectedSlots) current.slots[slot] = uid;
-      }
-
-      current.registeredPlayers[uid] = {
-        uid,
-        username,
-        gameUid,
-        teammates: cleanTeammates,
-        selectedSlots,
-        teamSize,
-        entryFee: chargedAmount,
-        joinedAt: Date.now(),
-        status: 'registered'
-      };
-
-      return current;
-    });
-
-    if (!registrationTx.committed) {
-      throw new Error('Tournament is full, slots are unavailable, or registration already exists');
-    }
-
-    registrationCommitted = true;
-
-    // Mark the debit completed and write an idempotent transaction history record.
-    try {
-      await userRef.child(`tournamentJoinDebits/${tournamentId}/status`).set('completed');
-
-      await db.ref(`transactions/${uid}/join_${tournamentId}`).set({
-        type: 'tournament_entry',
-        amount: -chargedAmount,
-        description: `Tournament entry fee - ${String(tournamentData.title || tournamentData.name || tournamentId).slice(0, 100)}`,
-        tournamentId,
-        timestamp: admin.database.ServerValue.TIMESTAMP
-      });
-    } catch (ledgerError) {
-      // Registration and debit are already committed; do not report a false join failure.
-      console.error('Tournament join ledger write error:', ledgerError.message);
-    }
-
-    const finalUser = (await userRef.get()).val() || {};
-
-    return res.json({
-      success: true,
-      status: 'success',
-      message: 'Tournament joined successfully',
-      tournamentId,
-      balance: Number(finalUser.balance || 0),
-      amountDeducted: chargedAmount,
-      entryFee: chargedAmount
-    });
-
-  } catch (error) {
-    console.error('Tournament join error:', error.message);
-
-    // Refund only when registration did NOT commit. Refund marker prevents double refunds.
-    if (walletDebited && !registrationCommitted) {
-      try {
-        await userRef.transaction(profile => {
-          if (!profile || typeof profile !== 'object') return;
-
-          profile.joinedTournaments = profile.joinedTournaments || {};
-          profile.tournamentJoinDebits = profile.tournamentJoinDebits || {};
-
-          const debit = profile.tournamentJoinDebits[tournamentId];
-
-          if (!debit || debit.status === 'refunded') return profile;
-
-          profile.balance = roundMoney(Number(profile.balance || 0) + Number(debit.amount || chargedAmount));
-
-          debit.status = 'refunded';
-          debit.refundedAt = Date.now();
-
-          delete profile.joinedTournaments[tournamentId];
-
-          return profile;
-        });
-      } catch (refundError) {
-        console.error('Tournament join refund error:', refundError.message);
-      }
-    }
-
-    return errorResponse(res, 400, error.message || 'Unable to join tournament');
-  }
-});
-
+// ============================================
+// HEALTH CHECK
+// ============================================
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok' });
+  res.status(200).json({
+    status: 'ok',
+    service: 'Claszon Payment Backend',
+    timestamp: new Date().toISOString()
+  });
 });
 
 
-app.post(
-  '/api/payments/create-order',
-  authenticate,
-  async (req, res) => {
-    try {
-      const amount = Number(req.body.amount);
+// ============================================
+// CREATE ZAPUPI PAYMENT ORDER
+// ============================================
 
-      if (
-        !Number.isFinite(amount) ||
-        amount < 10 ||
-        amount > 1000 ||
-        Math.round(amount * 100) !== amount * 100
-      ) {
-        return errorResponse(
-          res,
-          400,
-          'Amount must be between 10 and 1000'
-        );
-      }
-
-      // Deduction mode: user pays `amount`, 2.5% GST is deducted, `creditAmount` goes to wallet.
-      // (Agar GST extra add karna ho toh `gstAmount = roundMoney(amount * GST_RATE)` aur `gatewayAmount = roundMoney(amount + gstAmount)` kar sakte hain.)
-      const gstAmount = roundMoney(amount * GST_RATE);
-      const creditAmount = roundMoney(amount - gstAmount);
-      const gatewayAmount = roundMoney(amount);
-
-      const uid = req.user.uid;
-
-      const orderId =
-        'ZP' +
-        Date.now() +
-        crypto.randomBytes(5).toString('hex').toUpperCase();
-
-      const orderRef = db.ref(`zapupiOrders/${orderId}`);
-
-      await orderRef.set({
-        uid,
-        amount: gatewayAmount,
-        creditAmount,
-        gstAmount,
-        status: 'creating',
-        credited: false,
-        createdAt: admin.database.ServerValue.TIMESTAMP
-      });
-
-      const payload = {
-        zap_key: process.env.ZAPUPI_ZAP_KEY,
-        order_id: orderId,
-        amount: String(gatewayAmount),
-        remark: `Wallet recharge ${uid}`,
-        webhook_url: `${BASE_URL}/api/zapupi/webhook`
-      };
-
-      if (req.user.phone_number) {
-        payload.customer_mobile =
-          req.user.phone_number.replace(/\D/g, '').slice(-10);
-      }
-
-      if (RETURN_URL) {
-        const separator = RETURN_URL.includes('?') ? '&' : '?';
-
-        payload.success_url =
-          `${RETURN_URL}${separator}zapupi=success&order_id=${orderId}`;
-
-        payload.failed_url =
-          `${RETURN_URL}${separator}zapupi=failed&order_id=${orderId}`;
-
-        payload.timeout_url =
-          `${RETURN_URL}${separator}zapupi=pending&order_id=${orderId}`;
-      }
-
-      const gateway = await zapupiRequest(CREATE_URL, payload);
-
-      const paymentUrl = gateway.payment_url || gateway.data?.payment_url || '';
-      let safePaymentUrl = '';
-            try {
-        const parsedPaymentUrl = new URL(paymentUrl);
-        if (
-          parsedPaymentUrl.protocol === 'https:' &&
-          (
-            parsedPaymentUrl.hostname === 'pay.zapupi.com' ||
-            parsedPaymentUrl.hostname.endsWith('.zapupi.com')
-          )
-        ) {
-          safePaymentUrl = parsedPaymentUrl.toString();
-        }
-      } catch (_) {}
-
-      if (gateway.status !== 'success' || !safePaymentUrl) {
-        await orderRef.update({ status: 'failed' });
-
-        return errorResponse(
-          res,
-          502,
-          gateway.message || 'ZapUPI payment link was not received'
-        );
-      }
-
-      await orderRef.update({
-        status: 'pending',
-        paymentUrl: safePaymentUrl,
-        txnId: String(gateway.txn_id || '').slice(0, 100)
-      });
-
-      res.json({
-        status: 'success',
-        order_id: orderId,
-        payment_url: safePaymentUrl,
-        paymentUrl: safePaymentUrl,
-        gst_amount: gstAmount,
-        credit_amount: creditAmount
-      });
-    } catch (error) {
-      console.error('Create order error:', error.message);
-      errorResponse(res, 502, 'Unable to create payment order');
-    }
-  }
-);
-
-app.get(
-  '/api/payments/:orderId/status',
-  authenticate,
-  async (req, res) => {
-    try {
-      const orderId = req.params.orderId;
-
-      if (!/^ZP[0-9A-Z]+$/i.test(orderId)) {
-        return errorResponse(res, 400, 'Invalid order ID');
-      }
-
-      const snap = await db.ref(`zapupiOrders/${orderId}`).get();
-
-      if (!snap.exists()) {
-        return errorResponse(res, 404, 'Order not found');
-      }
-
-      if (snap.val().uid !== req.user.uid) {
-        return errorResponse(res, 403, 'Access denied');
-      }
-
-      const result = await processOrder(orderId);
-      res.json(result);
-    } catch (error) {
-      console.error('Status error:', error.message);
-      errorResponse(res, 502, 'Payment verification unavailable');
-    }
-  }
-);
-
-
-// Secure user withdrawal request: wallet changes are performed only by Admin SDK on the server.
-app.post('/api/withdrawals/request', authenticate, async (req, res) => {
-  let walletRef;
-  let deductedAmount = 0;
-  let walletBefore = null;
-
+app.post('/api/payments/create-order', authenticate, async (req, res) => {
   try {
     const uid = req.user.uid;
     const amount = Number(req.body.amount);
-    const upiId = String(req.body.upiId || '').trim();
-    const method = String(req.body.method || '').trim();
 
     if (
       !Number.isFinite(amount) ||
-      amount < 1 ||
+      amount < 10 ||
+      amount > 1000 ||
+      Math.round(amount * 100) !== amount * 100
+    ) {
+      return errorResponse(res, 400, 'Enter a valid amount between ₹10 and ₹1000');
+    }
+
+    const userSnap = await db.ref(`users/${uid}`).get();
+
+    if (!userSnap.exists()) {
+      return errorResponse(res, 404, 'User profile not found');
+    }
+
+    const user = userSnap.val() || {};
+
+    const orderId =
+      'ZP' +
+      Date.now().toString() +
+      crypto.randomBytes(5).toString('hex').toUpperCase();
+
+    const gstAmount = roundMoney(amount * GST_RATE);
+    const creditAmount = roundMoney(amount - gstAmount);
+
+    const orderRef = db.ref(`zapupiOrders/${orderId}`);
+
+    await orderRef.set({
+      orderId,
+      uid,
+      amount,
+      gstAmount,
+      creditAmount,
+      status: 'creating',
+      credited: false,
+      createdAt: admin.database.ServerValue.TIMESTAMP
+    });
+
+    const gatewayPayload = {
+      zap_key: process.env.ZAPUPI_ZAP_KEY,
+      amount: amount.toFixed(2),
+      order_id: orderId,
+      remark: `Claszon Wallet Recharge ${orderId}`,
+      redirect_url: RETURN_URL || BASE_URL
+    };
+
+    const gateway = await zapupiRequest(CREATE_URL, gatewayPayload);
+
+    const paymentUrl = String(
+      gateway.payment_url ||
+      gateway.payment_link ||
+      gateway.url ||
+      gateway.data?.payment_url ||
+      gateway.data?.payment_link ||
+      gateway.data?.url ||
+      ''
+    ).trim();
+
+    let safePaymentUrl = '';
+
+    try {
+      const parsedUrl = new URL(paymentUrl);
+
+      if (
+        parsedUrl.protocol === 'https:' &&
+        (
+          parsedUrl.hostname === 'pay.zapupi.com' ||
+          parsedUrl.hostname.endsWith('.zapupi.com')
+        )
+      ) {
+        safePaymentUrl = parsedUrl.toString();
+      }
+    } catch (_) {}
+
+    if (gateway.status !== 'success' || !safePaymentUrl) {
+      await orderRef.update({
+        status: 'failed',
+        failureReason: 'Payment link not received'
+      });
+
+      return errorResponse(
+        res,
+        502,
+        gateway.message || 'ZapUPI payment link was not received'
+      );
+    }
+
+    await orderRef.update({
+      status: 'pending',
+      paymentUrl: safePaymentUrl,
+      txnId: String(
+        gateway.txn_id || gateway.data?.txn_id || ''
+      ).slice(0, 100)
+    });
+
+    console.log('[payment-order-created]', {
+      orderId,
+      uidPrefix: uid.slice(0, 8),
+      amount
+    });
+
+    return res.json({
+      status: 'success',
+      success: true,
+      order_id: orderId,
+      payment_url: safePaymentUrl,
+      paymentUrl: safePaymentUrl,
+      gst_amount: gstAmount,
+      credit_amount: creditAmount
+    });
+
+  } catch (error) {
+    console.error('Create payment order error:', error.message);
+
+    return errorResponse(
+      res,
+      502,
+      'Unable to create payment order. Please try again.'
+    );
+  }
+});
+// ============================================
+// PAYMENT STATUS API
+// ============================================
+
+app.get('/api/payments/:orderId/status', authenticate, async (req, res) => {
+  try {
+    const orderId = String(req.params.orderId || '').trim();
+
+    if (!/^ZP[0-9]{13}[A-F0-9]{10}$/i.test(orderId)) {
+      return errorResponse(res, 400, 'Invalid order ID');
+    }
+
+    const orderSnap = await db.ref(`zapupiOrders/${orderId}`).get();
+
+    if (!orderSnap.exists()) {
+      return errorResponse(res, 404, 'Order not found');
+    }
+
+    const order = orderSnap.val();
+
+    if (order.uid !== req.user.uid) {
+      return errorResponse(res, 403, 'Access denied');
+    }
+
+    const result = await processOrder(orderId);
+
+    return res.json({
+      success: true,
+      ...result
+    });
+
+  } catch (error) {
+    console.error('Payment status error:', error.message);
+
+    return errorResponse(
+      res,
+      502,
+      'Payment verification unavailable. Please try again.'
+    );
+  }
+});
+
+
+// ============================================
+// UPI WITHDRAWAL REQUEST API
+// ============================================
+
+app.post('/api/withdrawals/request', authenticate, async (req, res) => {
+  const uid = req.user.uid;
+
+  try {
+    const amount = Number(req.body.amount);
+    const upiId = String(req.body.upiId || '').trim();
+
+    // Amount validation
+    if (
+      !Number.isFinite(amount) ||
+      amount < 10 ||
       amount > 100000 ||
       Math.round(amount * 100) !== amount * 100
     ) {
-      return errorResponse(res, 400, 'Enter a valid withdrawal amount');
+      return errorResponse(
+        res,
+        400,
+        'Withdrawal amount must be between ₹10 and ₹100000'
+      );
     }
 
-    if (!/^[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}$/.test(upiId)) {
+    // UPI ID validation
+    if (!/^[A-Za-z0-9._-]{2,100}@[A-Za-z0-9.-]{2,50}$/.test(upiId)) {
       return errorResponse(res, 400, 'Enter a valid UPI ID');
     }
 
-    if (!['Phone Pay', 'Paytm'].includes(method)) {
-      return errorResponse(res, 400, 'Unsupported withdrawal method');
-    }
-
-    const settingsSnap = await db.ref('appSettings/minWithdraw').get();
+    // Minimum withdrawal setting
+    const settingsSnap = await db.ref('settings/minWithdraw').get();
     const minWithdraw = Number(settingsSnap.val() || 10);
 
     if (amount < minWithdraw) {
-      return errorResponse(res, 400, `Minimum withdrawal is ₹${minWithdraw}`);
+      return errorResponse(
+        res,
+        400,
+        `Minimum withdrawal amount is ₹${minWithdraw}`
+      );
     }
 
-    walletRef = db.ref(`users/${uid}`);
+    const userRef = db.ref(`users/${uid}`);
 
-    // Read once for safe diagnostics. Never log email, UPI ID, tokens, or private keys.
-    const profileCheck = await walletRef.get();
-    const profileCheckValue = profileCheck.val();
+    // Avoid multiple pending requests by the same user.
+    const pendingSnap = await db.ref('withdrawals')
+      .orderByChild('userId')
+      .equalTo(uid)
+      .get();
 
-    console.info('[withdrawal-check]', {
-      uidPrefix: String(uid).slice(0, 8),
-      profileExists: profileCheck.exists(),
-      profileIsObject: !!profileCheckValue && typeof profileCheckValue === 'object',
-      winningCash: profileCheckValue && profileCheckValue.winningCash,
-      balance: profileCheckValue && profileCheckValue.balance,
-      requestedAmount: amount,
-      databaseProject: serviceAccount.project_id || 'unknown'
+    let hasPending = false;
+
+    pendingSnap.forEach(child => {
+      const item = child.val() || {};
+      if (String(item.status || '').toLowerCase() === 'pending') {
+        hasPending = true;
+      }
     });
 
-    const walletTx = await walletRef.transaction(profile => {
-      if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return;
+    if (hasPending) {
+      return errorResponse(
+        res,
+        409,
+        'You already have a pending withdrawal request'
+      );
+    }
+
+    const gstPercent = 2.5;
+    const gstAmount = roundMoney(amount * gstPercent / 100);
+    const netAmount = roundMoney(amount - gstAmount);
+
+    let walletDeducted = false;
+    let walletAfter = null;
+
+    // Deduct withdrawable winningCash and total balance atomically.
+    const walletTx = await userRef.transaction(profile => {
+      if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+        return;
+      }
 
       const winningCash = Number(profile.winningCash || 0);
       const balance = Number(profile.balance || 0);
 
       if (
         !Number.isFinite(winningCash) ||
-        winningCash < amount ||
         !Number.isFinite(balance) ||
+        winningCash < amount ||
         balance < amount
       ) {
         return;
       }
-
-      walletBefore = { winningCash, balance };
 
       profile.winningCash = roundMoney(winningCash - amount);
       profile.balance = roundMoney(balance - amount);
@@ -764,65 +602,72 @@ app.post('/api/withdrawals/request', authenticate, async (req, res) => {
     });
 
     if (!walletTx.committed) {
-      const latest = walletTx.snapshot && walletTx.snapshot.val();
+      const latest = walletTx.snapshot?.val() || {};
 
-      console.error('[withdrawal-rejected]', {
-        uidPrefix: String(uid).slice(0, 8),
-        profileExists: !!latest,
-        winningCash: latest && latest.winningCash,
-        balance: latest && latest.balance,
-        requestedAmount: amount,
-        databaseProject: serviceAccount.project_id || 'unknown'
+      console.warn('[withdrawal-insufficient-wallet]', {
+        uidPrefix: uid.slice(0, 8),
+        winningCash: Number(latest.winningCash || 0),
+        balance: Number(latest.balance || 0),
+        requestedAmount: amount
       });
 
       return errorResponse(
         res,
         400,
-        'Withdrawal wallet check failed. Please contact support with the latest server log.'
+        'Insufficient withdrawable balance'
       );
     }
 
-    deductedAmount = amount;
+    walletDeducted = true;
+    walletAfter = walletTx.snapshot.val() || {};
 
-    const gstPercent = 2.5;
-    const gstAmount = roundMoney(amount * gstPercent / 100);
-    const netAmount = roundMoney(amount - gstAmount);
-
+    // Save withdrawal request and transaction history.
     const withdrawalRef = db.ref('withdrawals').push();
     const transactionRef = db.ref(`transactions/${uid}`).push();
-    const now = admin.database.ServerValue.TIMESTAMP;
-    const profile = walletTx.snapshot.val() || {};
+
+    const timestamp = admin.database.ServerValue.TIMESTAMP;
 
     const updates = {};
 
     updates[`withdrawals/${withdrawalRef.key}`] = {
       userId: uid,
       userName: String(
-        profile.displayName || req.user.name || req.user.email || 'User'
+        walletAfter.displayName ||
+        req.user.name ||
+        req.user.email ||
+        'User'
       ).slice(0, 100),
-      userEmail: String(req.user.email || 'N/A').slice(0, 150),
+
+      userEmail: String(req.user.email || '').slice(0, 150),
+
       amount: netAmount,
       requestedAmount: amount,
       gstPercent,
       gstAmount,
       netAmount,
+
       method: 'UPI',
+
       methodDetails: {
         methodName: 'UPI',
-        providerName: method,
-        accountInfo: upiId,
         upiId
       },
+
+      upiId,
+
       walletDeducted: true,
       status: 'pending',
-      requestTimestamp: now
+
+      requestTimestamp: timestamp,
+      createdAt: timestamp
     };
 
     updates[`transactions/${uid}/${transactionRef.key}`] = {
       type: 'withdraw_request',
       amount: -amount,
-      description: `Withdrawal request via ${method} | Net ₹${netAmount.toFixed(2)} (fee ₹${gstAmount.toFixed(2)})`,
-      timestamp: now,
+      description:
+        `UPI withdrawal request - ₹${netAmount.toFixed(2)} after 2.5% GST`,
+      timestamp,
       withdrawalId: withdrawalRef.key,
       requestedAmount: amount,
       gstPercent,
@@ -832,38 +677,54 @@ app.post('/api/withdrawals/request', authenticate, async (req, res) => {
 
     try {
       await db.ref().update(updates);
-    } catch (writeError) {
-      // Compensate the wallet deduction if the request and ledger cannot be saved.
-      await walletRef.transaction(profileNow => {
-        if (!profileNow) return;
 
-        profileNow.winningCash = roundMoney(
-          Number(profileNow.winningCash || 0) + amount
+    } catch (saveError) {
+      // Refund wallet if request could not be saved.
+      await userRef.transaction(profile => {
+        if (!profile || typeof profile !== 'object') return;
+
+        profile.winningCash = roundMoney(
+          Number(profile.winningCash || 0) + amount
         );
 
-        profileNow.balance = roundMoney(
-          Number(profileNow.balance || 0) + amount
+        profile.balance = roundMoney(
+          Number(profile.balance || 0) + amount
         );
 
-        return profileNow;
+        return profile;
       });
 
-      deductedAmount = 0;
-      throw writeError;
+      walletDeducted = false;
+
+      throw saveError;
     }
+
+    console.log('[withdrawal-request-created]', {
+      withdrawalId: withdrawalRef.key,
+      uidPrefix: uid.slice(0, 8),
+      requestedAmount: amount,
+      gstAmount,
+      netAmount
+    });
 
     return res.json({
       success: true,
+      status: 'pending',
+      message: 'UPI withdrawal request submitted successfully',
       withdrawalId: withdrawalRef.key,
       requestedAmount: amount,
       gstAmount,
       netAmount,
-      winningCash: Number(profile.winningCash || 0),
-      balance: Number(profile.balance || 0)
+      balance: Number(walletAfter.balance || 0),
+      winningCash: Number(walletAfter.winningCash || 0)
     });
 
   } catch (error) {
-    console.error('Create withdrawal request error:', error.message);
+    console.error('[withdrawal-request-error]', {
+      uidPrefix: uid.slice(0, 8),
+      message: error.message
+    });
+
     return errorResponse(
       res,
       500,
@@ -871,83 +732,404 @@ app.post('/api/withdrawals/request', authenticate, async (req, res) => {
     );
   }
 });
-// ============================================
+// ==========================================
+// PART 4/5
+// ADMIN WITHDRAWAL APPROVAL / REJECTION
 // ZAPUPI WEBHOOK
-// ============================================
+// ==========================================
 
-app.post('/api/zapupi/webhook', async (req, res) => {
+// Get authenticated user's UID
+function getRequestUid(req) {
+  return req.uid || req.user?.uid || req.decodedToken?.uid || null;
+}
+
+// Verify that the logged-in user is the admin
+async function requireAdmin(req, res, next) {
   try {
-    const orderId = String(
-      req.body?.order_id ||
-      req.body?.data?.order_id ||
-      ''
-    ).trim();
+    const uid = getRequestUid(req);
 
-    if (!/^ZP[0-9]{13}[A-F0-9]{10}$/i.test(orderId)) {
-      return errorResponse(res, 400, 'Invalid webhook order ID');
+    if (!uid) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required"
+      });
     }
 
-    // Webhook payload ko directly payment proof nahi maana jayega.
-    // Payment status ZapUPI API se dobara verify hoga.
-    const result = await processOrder(orderId);
+    const adminSnap = await db.ref("adminConfig/adminUid").get();
 
-    return res.status(200).json({
-      success: true,
-      received: true,
-      order_id: orderId,
-      payment_status: result.payment_status,
-      credited: result.credited
-    });
+    if (!adminSnap.exists() || adminSnap.val() !== uid) {
+      return res.status(403).json({
+        success: false,
+        message: "Admin access denied"
+      });
+    }
+
+    req.adminUid = uid;
+    next();
 
   } catch (error) {
-    console.error('ZapUPI webhook error:', error.message);
+    console.error("Admin verification error:", error);
 
     return res.status(500).json({
       success: false,
-      message: 'Webhook processing failed'
+      message: "Admin verification failed"
+    });
+  }
+}
+
+
+// ------------------------------------------
+// ADMIN: APPROVE WITHDRAWAL
+// Admin must manually transfer UPI payment first
+// ------------------------------------------
+
+app.post(
+  "/api/admin/withdrawals/:withdrawalId/approve",
+  authenticate,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const withdrawalId = String(req.params.withdrawalId || "").trim();
+
+      if (!/^[A-Za-z0-9_-]{5,150}$/.test(withdrawalId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid withdrawal ID"
+        });
+      }
+
+      const withdrawalRef = db.ref(`withdrawals/${withdrawalId}`);
+      const withdrawalSnap = await withdrawalRef.get();
+
+      if (!withdrawalSnap.exists()) {
+        return res.status(404).json({
+          success: false,
+          message: "Withdrawal request not found"
+        });
+      }
+
+      const withdrawal = withdrawalSnap.val();
+
+      if (withdrawal.status !== "pending") {
+        return res.status(409).json({
+          success: false,
+          message: "This withdrawal is already processed"
+        });
+      }
+
+      // Admin must confirm that manual UPI transfer is completed.
+      if (req.body?.paymentConfirmed !== true) {
+        return res.status(400).json({
+          success: false,
+          message: "Confirm manual UPI payment before approval"
+        });
+      }
+
+      const paymentReference = String(
+        req.body?.paymentReference || ""
+      ).trim().slice(0, 120);
+
+      if (!paymentReference) {
+        return res.status(400).json({
+          success: false,
+          message: "Payment reference is required"
+        });
+      }
+
+      // Change status only if request is still pending.
+      const result = await withdrawalRef.transaction(current => {
+        if (!current || current.status !== "pending") {
+          return;
+        }
+
+        current.status = "completed";
+        current.paymentReference = paymentReference;
+        current.processedBy = req.adminUid;
+        current.processedAt = Date.now();
+
+        return current;
+      });
+
+      if (!result.committed) {
+        return res.status(409).json({
+          success: false,
+          message: "Withdrawal was already processed"
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: "Withdrawal approved successfully",
+        withdrawalId
+      });
+
+    } catch (error) {
+      console.error("Withdrawal approval error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Unable to approve withdrawal"
+      });
+    }
+  }
+);
+
+
+// ------------------------------------------
+// ADMIN: REJECT WITHDRAWAL + REFUND USER
+// Refund is protected against duplicate processing
+// ------------------------------------------
+
+app.post(
+  "/api/admin/withdrawals/:withdrawalId/reject",
+  authenticate,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const withdrawalId = String(req.params.withdrawalId || "").trim();
+
+      if (!/^[A-Za-z0-9_-]{5,150}$/.test(withdrawalId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid withdrawal ID"
+        });
+      }
+
+      const withdrawalRef = db.ref(`withdrawals/${withdrawalId}`);
+      const withdrawalSnap = await withdrawalRef.get();
+
+      if (!withdrawalSnap.exists()) {
+        return res.status(404).json({
+          success: false,
+          message: "Withdrawal request not found"
+        });
+      }
+
+      const withdrawal = withdrawalSnap.val();
+
+      if (withdrawal.status !== "pending") {
+        return res.status(409).json({
+          success: false,
+          message: "This withdrawal is already processed"
+        });
+      }
+
+      const uid = withdrawal.userId;
+
+      if (!uid) {
+        return res.status(400).json({
+          success: false,
+          message: "Withdrawal user information is missing"
+        });
+      }
+
+      // Refund the original requested amount, including GST,
+      // because a rejected withdrawal should not charge GST.
+      const refundAmount = roundMoney(
+        Number(withdrawal.requestedAmount || withdrawal.amount || 0)
+      );
+
+      if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid refund amount"
+        });
+      }
+
+      // Claim the refund before crediting the wallet.
+      const refundRef = db.ref(
+        `withdrawalRefunds/${withdrawalId}`
+      );
+
+      const claim = await refundRef.transaction(current => {
+        if (current) return;
+
+        return {
+          status: "processing",
+          userId: uid,
+          amount: refundAmount,
+          createdAt: Date.now()
+        };
+      });
+
+      if (!claim.committed) {
+        return res.status(409).json({
+          success: false,
+          message: "Refund has already been processed or started"
+        });
+      }
+
+      // Refund wallet once.
+      const userRef = db.ref(`users/${uid}`);
+
+      const walletResult = await userRef.transaction(user => {
+        if (!user) return;
+
+        const winningCash = Number(user.winningCash || 0);
+        const balance = Number(user.balance || 0);
+
+        user.winningCash = roundMoney(winningCash + refundAmount);
+        user.balance = roundMoney(balance + refundAmount);
+
+        return user;
+      });
+
+      if (!walletResult.committed) {
+        await refundRef.update({
+          status: "failed",
+          failedAt: Date.now()
+        });
+
+        return res.status(500).json({
+          success: false,
+          message: "Wallet refund could not be completed"
+        });
+      }
+
+      // Mark withdrawal as rejected.
+      const rejectResult = await withdrawalRef.transaction(current => {
+        if (!current || current.status !== "pending") {
+          return;
+        }
+
+        current.status = "rejected";
+        current.rejectionReason = String(
+          req.body?.reason || "Rejected by admin"
+        ).slice(0, 200);
+        current.refundedAmount = refundAmount;
+        current.processedBy = req.adminUid;
+        current.processedAt = Date.now();
+
+        return current;
+      });
+
+      if (!rejectResult.committed) {
+        // Do not automatically refund again.
+        // The refund marker prevents duplicate credits.
+        await refundRef.update({
+          status: "credited_with_status_error",
+          creditedAt: Date.now()
+        });
+
+        return res.status(409).json({
+          success: false,
+          message: "Refund credited, but withdrawal status needs admin review"
+        });
+      }
+
+      await refundRef.update({
+        status: "completed",
+        creditedAt: Date.now()
+      });
+
+      return res.json({
+        success: true,
+        message: "Withdrawal rejected and amount refunded",
+        withdrawalId,
+        refundedAmount: refundAmount
+      });
+
+    } catch (error) {
+      console.error("Withdrawal rejection error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Unable to reject withdrawal"
+      });
+    }
+  }
+);
+
+
+// ------------------------------------------
+// ZAPUPI WEBHOOK
+// Payment status is verified using ZapUPI API
+// before wallet credit.
+// ------------------------------------------
+
+app.post("/api/zapupi/webhook", async (req, res) => {
+  try {
+    const orderId = String(
+      req.body?.order_id ||
+      req.body?.orderId ||
+      ""
+    ).trim();
+
+    if (!orderId) {
+      return res.status(400).json({
+        success: false,
+        message: "Order ID missing"
+      });
+    }
+
+    const orderSnap = await db.ref(
+      `zapupiOrders/${orderId}`
+    ).get();
+
+    if (!orderSnap.exists()) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found"
+      });
+    }
+
+    const order = orderSnap.val();
+
+    // Verify payment directly with ZapUPI.
+    const processed = await processOrder(orderId, order);
+
+    return res.json({
+      success: true,
+      processed
+    });
+
+  } catch (error) {
+    console.error("ZapUPI webhook error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Webhook processing failed"
     });
   }
 });
 
+// ==========================================
+// PART 5/5
+// FINAL ERROR HANDLING + SERVER START
+// ==========================================
 
-// ============================================
-// GLOBAL ERROR HANDLER
-// ============================================
-
-app.use((err, req, res, next) => {
-  console.error('Server error:', err.message);
-
-  if (res.headersSent) {
-    return next(err);
-  }
-
-  if (err.message === 'Origin not allowed') {
-    return res.status(403).json({
-      success: false,
-      message: 'Request origin not allowed'
-    });
-  }
-
-  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
-    return res.status(400).json({
-      success: false,
-      message: 'Invalid JSON request'
-    });
-  }
-
-  return res.status(500).json({
+// Unknown API route
+app.use((req, res) => {
+  return res.status(404).json({
     success: false,
-    message: 'Internal server error'
+    message: "API route not found"
   });
 });
 
 
-// ============================================
-// SERVER START
-// ============================================
+// Global error handler
+app.use((error, req, res, next) => {
+  console.error("Server error:", error);
 
+  if (res.headersSent) {
+    return next(error);
+  }
+
+  return res.status(500).json({
+    success: false,
+    message: "Internal server error"
+  });
+});
+
+
+// Start server
 const PORT = Number(process.env.PORT || 3000);
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Claszon payment backend running on port ${PORT}`);
+app.listen(PORT, "0.0.0.0", () => {
+  console.log("----------------------------------");
+  console.log("CLASZON PAYMENT BACKEND RUNNING");
+  console.log("Port:", PORT);
+  console.log("Environment:", process.env.NODE_ENV || "production");
+  console.log("GST Rate:", GST_RATE * 100 + "%");
+  console.log("----------------------------------");
 });
