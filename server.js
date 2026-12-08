@@ -550,6 +550,12 @@ app.post('/api/withdrawals/request', authenticate, async (req, res) => {
     console.log("WITHDRAWAL UID:", uid);
 
 const userSnap = await userRef.get();
+    console.log("========== WITHDRAW DEBUG ==========");
+console.log("AUTH UID:", uid);
+console.log("USER PATH:", `users/${uid}`);
+console.log("USER EXISTS:", userSnap.exists());
+console.log("FULL USER DATA:", JSON.stringify(userSnap.val()));
+console.log("====================================");
 
 console.log("USER EXISTS:", userSnap.exists());
 
