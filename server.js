@@ -30,6 +30,7 @@ admin.initializeApp({
 
 const db = admin.database();
 const app = express();
+app.set("trust proxy", 1);
 
 // Only trust the proxy when explicitly configured by the hosting platform.
 if (process.env.TRUST_PROXY === 'true') app.set('trust proxy', 1);
