@@ -508,243 +508,214 @@ app.get('/api/payments/:orderId/status', authenticate, async (req, res) => {
 // UPI WITHDRAWAL REQUEST API
 // ============================================
 
+// ============================================
+// CLASZON - SECURE UPI WITHDRAWAL REQUEST
+// Withdrawable wallet: winningCash
+// GST: 2.5%
+// ============================================
+
 app.post('/api/withdrawals/request', authenticate, async (req, res) => {
-  const uid = req.user.uid;
-
-  try {
-    const amount = Number(req.body.amount);
-    const upiId = String(req.body.upiId || '').trim();
-
-    // Amount validation
-    if (
-      !Number.isFinite(amount) ||
-      amount < 10 ||
-      amount > 100000 ||
-      Math.round(amount * 100) !== amount * 100
-    ) {
-      return errorResponse(
-        res,
-        400,
-        'Withdrawal amount must be between ₹10 and ₹100000'
-      );
-    }
-
-    // UPI ID validation
-    if (!/^[A-Za-z0-9._-]{2,100}@[A-Za-z0-9.-]{2,50}$/.test(upiId)) {
-      return errorResponse(res, 400, 'Enter a valid UPI ID');
-    }
-
-    // Minimum withdrawal setting
-    const settingsSnap = await db.ref('settings/minWithdraw').get();
-    const minWithdraw = Number(settingsSnap.val() || 10);
-
-    if (amount < minWithdraw) {
-      return errorResponse(
-        res,
-        400,
-        `Minimum withdrawal amount is ₹${minWithdraw}`
-      );
-    }
-
-    const userRef = db.ref(`users/${uid}`);
-    console.log("WITHDRAWAL UID:", uid);
-
-const userSnap = await userRef.get();
-    console.log("========== WITHDRAW DEBUG ==========");
-console.log("AUTH UID:", uid);
-console.log("USER PATH:", `users/${uid}`);
-console.log("USER EXISTS:", userSnap.exists());
-console.log("FULL USER DATA:", JSON.stringify(userSnap.val()));
-console.log("====================================");
-
-console.log("USER EXISTS:", userSnap.exists());
-
-console.log("USER DATA:", userSnap.val());
-
-    // Avoid multiple pending requests by the same user.
-    const pendingSnap = await db.ref('withdrawals')
-      .orderByChild('userId')
-      .equalTo(uid)
-      .get();
-
-    let hasPending = false;
-
-    pendingSnap.forEach(child => {
-      const item = child.val() || {};
-      if (String(item.status || '').toLowerCase() === 'pending') {
-        hasPending = true;
-      }
-    });
-
-    if (hasPending) {
-      return errorResponse(
-        res,
-        409,
-        'You already have a pending withdrawal request'
-      );
-    }
-
-    const gstPercent = 2.5;
-    const gstAmount = roundMoney(amount * gstPercent / 100);
-    const netAmount = roundMoney(amount - gstAmount);
-
-    let walletDeducted = false;
-    let walletAfter = null;
-
-    // Deduct withdrawable winningCash and total balance atomically.
-    const walletTx = await userRef.transaction(profile => {
-      if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
-        return;
-      }
-
-      const winningCash = Number(profile.winningCash || 0);
-      const balance = Number(profile.balance || 0);
-
-      if (
-        !Number.isFinite(winningCash) ||
-        !Number.isFinite(balance) ||
-        winningCash < amount ||
-        balance < amount
-      ) {
-        return;
-      }
-
-      profile.winningCash = roundMoney(winningCash - amount);
-      profile.balance = roundMoney(balance - amount);
-
-      return profile;
-    });
-
-    if (!walletTx.committed) {
-      const latest = walletTx.snapshot?.val() || {};
-
-      console.warn('[withdrawal-insufficient-wallet]', {
-        uidPrefix: uid.slice(0, 8),
-        winningCash: Number(latest.winningCash || 0),
-        balance: Number(latest.balance || 0),
-        requestedAmount: amount
-      });
-
-      return errorResponse(
-        res,
-        400,
-        'Insufficient withdrawable balance'
-      );
-    }
-
-    walletDeducted = true;
-    walletAfter = walletTx.snapshot.val() || {};
-
-    // Save withdrawal request and transaction history.
-    const withdrawalRef = db.ref('withdrawals').push();
-    const transactionRef = db.ref(`transactions/${uid}`).push();
-
-    const timestamp = admin.database.ServerValue.TIMESTAMP;
-
-    const updates = {};
-
-    updates[`withdrawals/${withdrawalRef.key}`] = {
-      userId: uid,
-      userName: String(
-        walletAfter.displayName ||
-        req.user.name ||
-        req.user.email ||
-        'User'
-      ).slice(0, 100),
-
-      userEmail: String(req.user.email || '').slice(0, 150),
-
-      amount: netAmount,
-      requestedAmount: amount,
-      gstPercent,
-      gstAmount,
-      netAmount,
-
-      method: 'UPI',
-
-      methodDetails: {
-        methodName: 'UPI',
-        upiId
-      },
-
-      upiId,
-
-      walletDeducted: true,
-      status: 'pending',
-
-      requestTimestamp: timestamp,
-      createdAt: timestamp
-    };
-
-    updates[`transactions/${uid}/${transactionRef.key}`] = {
-      type: 'withdraw_request',
-      amount: -amount,
-      description:
-        `UPI withdrawal request - ₹${netAmount.toFixed(2)} after 2.5% GST`,
-      timestamp,
-      withdrawalId: withdrawalRef.key,
-      requestedAmount: amount,
-      gstPercent,
-      gstAmount,
-      netAmount
-    };
+    const uid = req.user.uid;
 
     try {
-      await db.ref().update(updates);
+        const amount = Number(req.body.amount);
+        const upiId = String(req.body.upiId || '').trim();
+        const method = String(req.body.method || 'UPI').trim();
 
-    } catch (saveError) {
-      // Refund wallet if request could not be saved.
-      await userRef.transaction(profile => {
-        if (!profile || typeof profile !== 'object') return;
+        // Amount validation
+        if (
+            !Number.isFinite(amount) ||
+            amount < 10 ||
+            amount > 100000 ||
+            Math.round(amount * 100) !== amount * 100
+        ) {
+            return errorResponse(res, 400, 'Enter a valid withdrawal amount');
+        }
 
-        profile.winningCash = roundMoney(
-          Number(profile.winningCash || 0) + amount
+        // UPI validation
+        if (!/^[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}$/.test(upiId)) {
+            return errorResponse(res, 400, 'Enter a valid UPI ID');
+        }
+
+        if (method !== 'UPI') {
+            return errorResponse(res, 400, 'Only UPI withdrawal is supported');
+        }
+
+        // Minimum withdrawal setting
+        const settingsSnap = await db.ref('settings/minWithdraw').get();
+        const minWithdraw = Number(settingsSnap.val() || 10);
+
+        if (amount < minWithdraw) {
+            return errorResponse(res, 400, `Minimum withdrawal is ₹${minWithdraw}`);
+        }
+
+        const userRef = db.ref(`users/${uid}`);
+
+        // Confirm exact user record
+        const beforeSnap = await userRef.get();
+
+        if (!beforeSnap.exists()) {
+            return errorResponse(res, 404, 'User wallet not found');
+        }
+
+        const before = beforeSnap.val();
+
+        console.log('[WITHDRAWAL CHECK]', {
+            uidPrefix: uid.substring(0, 8),
+            winningCash: before.winningCash,
+            balance: before.balance,
+            requestedAmount: amount
+        });
+
+        // winningCash is the withdrawable wallet.
+        // balance is the overall wallet total.
+        const availableWinningCash = Number(before.winningCash || 0);
+        const totalBalance = Number(before.balance || 0);
+
+        if (
+            !Number.isFinite(availableWinningCash) ||
+            !Number.isFinite(totalBalance) ||
+            availableWinningCash < amount ||
+            totalBalance < amount
+        ) {
+            return errorResponse(res, 400, 'Insufficient withdrawable balance');
+        }
+
+        // Atomic wallet deduction
+        const walletTx = await userRef.transaction(user => {
+            if (!user || typeof user !== 'object') return;
+
+            const winningCash = Number(user.winningCash || 0);
+            const balance = Number(user.balance || 0);
+
+            if (
+                !Number.isFinite(winningCash) ||
+                !Number.isFinite(balance) ||
+                winningCash < amount ||
+                balance < amount
+            ) {
+                return;
+            }
+
+            user.winningCash = roundMoney(winningCash - amount);
+            user.balance = roundMoney(balance - amount);
+
+            return user;
+        });
+
+        if (!walletTx.committed) {
+            const latest = walletTx.snapshot.val() || {};
+
+            console.error('[WITHDRAWAL TRANSACTION FAILED]', {
+                uidPrefix: uid.substring(0, 8),
+                winningCash: latest.winningCash,
+                balance: latest.balance,
+                requestedAmount: amount
+            });
+
+            return errorResponse(
+                res,
+                409,
+                'Wallet changed during withdrawal. Refresh and try again.'
+            );
+        }
+
+        // GST calculation
+        const gstPercent = 2.5;
+        const gstAmount = roundMoney(amount * gstPercent / 100);
+        const netAmount = roundMoney(amount - gstAmount);
+
+        const withdrawalRef = db.ref('withdrawals').push();
+        const transactionRef = db.ref(`transactions/${uid}`).push();
+
+        const profile = walletTx.snapshot.val() || {};
+
+        const updates = {};
+
+        updates[`withdrawals/${withdrawalRef.key}`] = {
+            userId: uid,
+            userName: String(profile.displayName || 'User').slice(0, 100),
+            userEmail: String(req.user.email || '').slice(0, 150),
+
+            amount: netAmount,
+            requestedAmount: amount,
+            gstPercent: gstPercent,
+            gstAmount: gstAmount,
+            netAmount: netAmount,
+
+            method: 'UPI',
+            upiId: upiId,
+
+            methodDetails: {
+                methodName: 'UPI',
+                providerName: 'UPI',
+                accountInfo: upiId,
+                upiId: upiId
+            },
+
+            walletDeducted: true,
+            status: 'pending',
+            requestTimestamp: admin.database.ServerValue.TIMESTAMP
+        };
+
+        updates[`transactions/${uid}/${transactionRef.key}`] = {
+            type: 'withdraw_request',
+            amount: -amount,
+            description: `UPI Withdrawal | GST ₹${gstAmount} | Receive ₹${netAmount}`,
+            timestamp: admin.database.ServerValue.TIMESTAMP,
+            withdrawalId: withdrawalRef.key,
+            requestedAmount: amount,
+            gstAmount: gstAmount,
+            netAmount: netAmount
+        };
+
+        try {
+            await db.ref().update(updates);
+        } catch (writeError) {
+            console.error('[WITHDRAWAL SAVE ERROR]', writeError.message);
+
+            // Do not silently issue an automatic second deduction.
+            // Mark for manual reconciliation if the database write fails.
+            await db.ref(`withdrawalRecovery/${withdrawalRef.key}`).set({
+                userId: uid,
+                amount: amount,
+                status: 'review_required',
+                createdAt: Date.now()
+            });
+
+            return errorResponse(
+                res,
+                500,
+                'Withdrawal needs support review. Do not submit again.'
+            );
+        }
+
+        console.log('[WITHDRAWAL SUCCESS]', {
+            withdrawalId: withdrawalRef.key,
+            amount: amount,
+            gst: gstAmount,
+            receive: netAmount
+        });
+
+        return res.json({
+            success: true,
+            message: 'Withdrawal request submitted successfully',
+            withdrawalId: withdrawalRef.key,
+            requestedAmount: amount,
+            gstAmount: gstAmount,
+            netAmount: netAmount,
+            status: 'pending'
+        });
+
+    } catch (error) {
+        console.error('[WITHDRAWAL ERROR]', error.message);
+
+        return errorResponse(
+            res,
+            500,
+            'Unable to submit withdrawal request'
         );
-
-        profile.balance = roundMoney(
-          Number(profile.balance || 0) + amount
-        );
-
-        return profile;
-      });
-
-      walletDeducted = false;
-
-      throw saveError;
     }
-
-    console.log('[withdrawal-request-created]', {
-      withdrawalId: withdrawalRef.key,
-      uidPrefix: uid.slice(0, 8),
-      requestedAmount: amount,
-      gstAmount,
-      netAmount
-    });
-
-    return res.json({
-      success: true,
-      status: 'pending',
-      message: 'UPI withdrawal request submitted successfully',
-      withdrawalId: withdrawalRef.key,
-      requestedAmount: amount,
-      gstAmount,
-      netAmount,
-      balance: Number(walletAfter.balance || 0),
-      winningCash: Number(walletAfter.winningCash || 0)
-    });
-
-  } catch (error) {
-    console.error('[withdrawal-request-error]', {
-      uidPrefix: uid.slice(0, 8),
-      message: error.message
-    });
-
-    return errorResponse(
-      res,
-      500,
-      'Unable to submit withdrawal request. Please try again.'
-    );
-  }
 });
 // ==========================================
 // PART 4/5
