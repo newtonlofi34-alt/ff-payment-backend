@@ -547,6 +547,13 @@ app.post('/api/withdrawals/request', authenticate, async (req, res) => {
     }
 
     const userRef = db.ref(`users/${uid}`);
+    console.log("WITHDRAWAL UID:", uid);
+
+const userSnap = await userRef.get();
+
+console.log("USER EXISTS:", userSnap.exists());
+
+console.log("USER DATA:", userSnap.val());
 
     // Avoid multiple pending requests by the same user.
     const pendingSnap = await db.ref('withdrawals')
