@@ -1,1 +1,22 @@
  
+{
+  "name": "shopnest-backend",
+  "version": "1.0.0",
+  "description": "ShopNest backend API with Firebase Admin SDK and Razorpay verification preparation",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "firebase-admin": "^13.0.1",
+    "helmet": "^8.0.0",
+    "razorpay": "^2.9.5"
+  }
+}
