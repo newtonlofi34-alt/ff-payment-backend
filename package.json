@@ -1,8 +1,8 @@
 
 {
   "name": "claszon-payment-backend",
-  "version": "1.0.0",
-  "description": "Claszon Gaming Tournament App Razorpay Payment Backend",
+  "version": "2.0.0",
+  "description": "Claszon secure Razorpay Dynamic UPI QR payment backend",
   "main": "server.js",
   "engines": {
     "node": ">=18.0.0"
