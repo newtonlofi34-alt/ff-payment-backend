@@ -1,8 +1,8 @@
- 
+
 {
-  "name": "shopnest-backend",
+  "name": "claszon-payment-backend",
   "version": "1.0.0",
-  "description": "ShopNest backend API with Firebase Admin SDK and Razorpay verification preparation",
+  "description": "Claszon Gaming Tournament App Razorpay Payment Backend",
   "main": "server.js",
   "engines": {
     "node": ">=18.0.0"
